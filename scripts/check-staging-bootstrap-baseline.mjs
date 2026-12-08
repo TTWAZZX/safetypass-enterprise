@@ -47,6 +47,7 @@ const expectedForward = [
   '20261123100000_verify_line_and_share_rate_limits.sql',
   '20261123101000_lease_external_registration_emails.sql',
   '20261123110000_restore_protected_report_exports.sql',
+  '20261208091500_preserve_admin_relink_pass_token.sql',
 ];
 assert(JSON.stringify(forward) === JSON.stringify(expectedForward), `Unexpected migrations after baseline boundary: ${forward.join(', ')}`);
 
@@ -100,6 +101,7 @@ const setupSql = `
 
 const tests = [
   'supabase/tests/admin_pin_reset_test.sql',
+  'supabase/tests/admin_pin_reset_auth_relink_test.sql',
   'supabase/tests/staged_registration_flow_test.sql',
   'supabase/tests/admin_user_role_management_test.sql',
   'supabase/tests/admin_training_access_guards_test.sql',

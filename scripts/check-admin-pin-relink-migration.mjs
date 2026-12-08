@@ -37,6 +37,9 @@ const migration = unwrapTransaction(readFileSync(
 )) + '\n' + unwrapTransaction(readFileSync(
   'supabase/migrations/20260818171500_admin_pin_reset_service_begin.sql',
   'utf8',
+)) + '\n' + unwrapTransaction(readFileSync(
+  'supabase/migrations/20261208091500_preserve_admin_relink_pass_token.sql',
+  'utf8',
 ));
 const regression = unwrapTransaction(readFileSync(
   'supabase/tests/admin_pin_reset_auth_relink_test.sql',
