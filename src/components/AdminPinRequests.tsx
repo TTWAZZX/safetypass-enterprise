@@ -21,21 +21,28 @@ export default function AdminPinRequests() {
   const [notice, setNotice] = useState('');
   const [verified, setVerified] = useState('');
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async ({ message = '', decisionError = '' } = {}) => {
     setBusy(true);
-    setError('');
+    setError(decisionError);
+    setNotice(message);
     setVerified('');
+    setRows([]);
     try {
       const result = await api.managePinRequests('list-pin-requests');
       setRows(result.requests);
     } catch {
-      setError('โหลดคำขอรีเซต PIN ไม่สำเร็จ กรุณาโหลดรายการใหม่');
+      setError([decisionError, 'โหลดคำขอรีเซต PIN ไม่สำเร็จ กรุณาโหลดรายการใหม่'].filter(Boolean).join(' '));
     } finally {
       setBusy(false);
     }
   }, []);
 
   useEffect(() => { void refresh(); }, [refresh]);
+
+  function toggleInbox() {
+    if (!open && !busy) void refresh();
+    setOpen(!open);
+  }
 
   function clearLink() {
     if (!linked) return;
@@ -53,16 +60,18 @@ export default function AdminPinRequests() {
     setNotice('');
     try {
       const result = await api.managePinRequests(action, item.id, verified === item.id);
-      if (action === 'reject-pin-request') setNotice('ปฏิเสธคำขอแล้ว PIN เดิมยังใช้ได้');
-      else if (action === 'resend-pin-result') setNotice('ส่งอีเมลแจ้งผลแล้ว เวลา PIN หมดอายุยังคงเดิม');
-      else setNotice(`อนุมัติแล้ว PIN หมดอายุ ${formatTime(result.expiresAt)} น. • ${result.emailSent
-        ? 'ส่งอีเมลแจ้งผู้ขอแล้ว' : 'ยังยืนยันการส่งอีเมลไม่ได้ รอ 30 วินาทีแล้วโหลดรายการใหม่เพื่อส่งซ้ำ'}`);
-      clearLink();
-      await refresh();
+      let message: string;
+      if (action === 'reject-pin-request') message = 'ปฏิเสธคำขอแล้ว PIN เดิมยังใช้ได้';
+      else if (action === 'resend-pin-result') message = 'ส่งอีเมลแจ้งผลแล้ว เวลา PIN หมดอายุยังคงเดิม';
+      else message = `อนุมัติแล้ว PIN หมดอายุ ${formatTime(result.expiresAt)} น. • ${result.emailSent
+        ? 'ส่งอีเมลแจ้งผู้ขอแล้ว' : 'ยังยืนยันการส่งอีเมลไม่ได้ รอ 30 วินาทีแล้วโหลดรายการใหม่เพื่อส่งซ้ำ'}`;
+      if (action !== 'approve-pin-request' || result.emailSent) clearLink();
+      await refresh({ message: reference(item.id) + ' ' + message });
     } catch (err) {
-      setVerified('');
-      setError(err instanceof Error && !(err instanceof TypeError) ? err.message : 'ตรวจสอบผลไม่ได้ กรุณาโหลดรายการใหม่');
-      setBusy(false);
+      // Another admin may have decided the request, or the response was lost.
+      // Reload the current state without repeating a reset or sending mail.
+      const decisionError = err instanceof Error && !(err instanceof TypeError) ? err.message : 'ตรวจสอบผลไม่ได้ กรุณาตรวจสอบสถานะคำขอ';
+      await refresh({ decisionError });
     }
   }
 
@@ -70,10 +79,10 @@ export default function AdminPinRequests() {
   return <section className="mb-5 rounded-2xl border border-blue-200 bg-white p-4 text-sm text-slate-800 shadow-sm">
     <div className="flex items-center justify-between gap-2">
       <button type="button" aria-expanded={open} className="flex min-h-11 items-center gap-2 text-left font-bold text-blue-800"
-        onClick={() => setOpen(!open)}>
-        <KeyRound size={19} /> คำขอรีเซต PIN ({rows.length}) {open ? '▴' : '▾'}
+        onClick={toggleInbox}>
+        <KeyRound size={19} /> คำขอรีเซต PIN {busy ? '(…)' : `(${rows.length})`} {open ? '▴' : '▾'}
       </button>
-      <button type="button" disabled={busy} aria-label="โหลดคำขอรีเซต PIN ใหม่" onClick={refresh}
+      <button type="button" disabled={busy} aria-label="โหลดคำขอรีเซต PIN ใหม่" onClick={() => void refresh()}
         className="flex min-h-11 min-w-11 items-center justify-center rounded-xl bg-slate-100 text-slate-700">
         <RefreshCw size={17} className={busy ? 'animate-spin' : ''} />
       </button>

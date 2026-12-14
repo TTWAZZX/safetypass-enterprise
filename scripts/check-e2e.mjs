@@ -737,6 +737,61 @@ try {
   await pinPage.getByRole('checkbox', { name: /ตรวจตัวตนผู้ขอ/ }).check();
   await approve.click();
   await pinPage.getByText(/ส่งอีเมลแจ้งผู้ขอแล้ว/).waitFor();
+  const emptyInbox = pinPage.getByText('ไม่มีคำขอรอดำเนินการ');
+  await emptyInbox.waitFor();
+
+  // A new request arrives while Overview is open. A second administrator
+  // handles it just before the first administrator confirms the reset.
+  const inbox = pinPage.getByRole('button', { name: /^คำขอรีเซต PIN/ });
+  const reloadInbox = pinPage.getByRole('button', { name: 'โหลดคำขอรีเซต PIN ใหม่' });
+  await inbox.click();
+  const nextRequest = {
+    id: '70000001-0000-4000-8000-000000000004', state: 'WAITING', name: 'ผู้ขอรายใหม่',
+    maskedId: '133••••••7891', requestedAt: new Date().toISOString(), email: 'next@example.org',
+  };
+  let requests = [nextRequest];
+  const decisions = [];
+  await pinPage.route('**/api/set-auth-pin', route => {
+    const { action, requestId, identityVerified } = route.request().postDataJSON();
+    if (action === 'list-pin-requests') return json(route, { requests });
+    if (!requests.length || requestId !== requests[0].id) return json(route, {}, 400);
+    decisions.push(action);
+    requests = [];
+    if (action === 'approve-pin-request' && identityVerified) return json(route, {}, 409);
+    if (action === 'reject-pin-request') return json(route, { ok: true });
+    if (action === 'resend-pin-result') return json(route, { ok: true, emailSent: true });
+    return json(route, {}, 400);
+  });
+  await inbox.click();
+  await pinPage.getByText(nextRequest.email, { exact: true }).waitFor();
+  await pinPage.getByRole('checkbox', { name: /ตรวจตัวตนผู้ขอ/ }).check();
+  await approve.click();
+  await pinPage.getByText('คำขอหมดอายุหรือมีผู้ดำเนินการแล้ว').waitFor();
+  await approve.waitFor({ state: 'detached' });
+  await pinPage.getByRole('button', { name: /^คำขอรีเซต PIN \(0\)/ }).waitFor();
+
+  requests = [{ ...nextRequest, id: '70000002-0000-4000-8000-000000000005' }];
+  await reloadInbox.click();
+  await approve.waitFor();
+  if (await approve.isEnabled()) throw new Error('Previous verification leaked into a new request');
+  pinPage.once('dialog', dialog => dialog.accept());
+  await pinPage.getByRole('button', { name: 'ปฏิเสธ', exact: true }).click();
+  await pinPage.getByText('ปฏิเสธคำขอแล้ว PIN เดิมยังใช้ได้').waitFor();
+  await emptyInbox.waitFor();
+
+  requests = [{ ...nextRequest, state: 'APPROVED', busy: true, expiresAt: new Date(Date.now() + 600000).toISOString() }];
+  await reloadInbox.click();
+  const resend = pinPage.getByRole('button', { name: 'ส่งอีเมลแจ้งผลซ้ำ' });
+  await resend.waitFor();
+  if (await resend.isEnabled() || await approve.count()) throw new Error('Incorrect actions during email cooldown');
+  requests[0].busy = false;
+  await reloadInbox.click();
+  await resend.click();
+  await pinPage.getByText('ส่งอีเมลแจ้งผลแล้ว เวลา PIN หมดอายุยังคงเดิม').waitFor();
+  await emptyInbox.waitFor();
+  if (decisions.join(',') !== 'approve-pin-request,reject-pin-request,resend-pin-result') {
+    throw new Error('Unexpected PIN decision or duplicate reset during retry');
+  }
   await pinContext.close();
 
   const invitationContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
