@@ -11,6 +11,7 @@ const unknownNationalId = '1339900567892';
 const adminNationalId = '1000000000001';
 const userId = '10000000-0000-4000-8000-000000000001';
 const adminId = '10000000-0000-4000-8000-000000000002';
+const pinRequestId = '70000000-0000-4000-8000-000000000003';
 const vendorId = '20000000-0000-4000-8000-000000000001';
 const alternateVendor = { id: '20000000-0000-4000-8000-000000000003', name: 'บริษัท Northern Services', status: 'APPROVED' };
 const future = '2027-07-29T23:59:59.000Z';
@@ -74,6 +75,7 @@ function examQuestions(type) {
 }
 
 async function installMocks(page, options = {}) {
+  let requestedEmail = '';
   let currentRole = 'USER';
   let currentAuthEmail = `${userNationalId}@safetypass.com`;
   const authDiagnostics = {
@@ -569,6 +571,23 @@ async function installMocks(page, options = {}) {
   await page.route('**/api/auth-session-status', (route) => json(route, { requiresPinUpgrade: false }));
   await page.route('**/api/set-auth-pin', (route) => {
     const payload = route.request().postDataJSON?.() || {};
+    if (payload.action === 'request-pin-reset') {
+      if (payload.nationalId !== userNationalId) return json(route, {}, 400);
+      requestedEmail = payload.email;
+      return json(route, { ok: true }, 202);
+    }
+    if (payload.action === 'list-pin-requests') {
+      return json(route, { requests: requestedEmail ? [{
+        id: pinRequestId, state: 'WAITING', name: 'ผู้ขอทดสอบ', vendor: 'บริษัททดสอบ',
+        maskedId: '133••••••7890', requestedAt: new Date().toISOString(), email: requestedEmail,
+      }] : [] });
+    }
+    if (payload.action === 'approve-pin-request') {
+      if (currentRole !== 'ADMIN' || !payload.identityVerified || payload.requestId !== pinRequestId
+        || !route.request().headers().authorization || !requestedEmail) return json(route, {}, 403);
+      requestedEmail = '';
+      return json(route, { ok: true, expiresAt: new Date(Date.now() + 1800000).toISOString(), emailSent: true });
+    }
     if (payload.action === 'admin-identity-step-up') {
       authDiagnostics.identityStepUpRequests += 1;
       return json(route, { ok: true, stepUpToken: 'e2e-step-up-token', expiresAt: new Date(Date.now() + 5 * 60_000).toISOString() });
@@ -636,8 +655,8 @@ async function installMocks(page, options = {}) {
   return authDiagnostics;
 }
 
-async function login(page, nationalId) {
-  await page.goto(appUrl, { waitUntil: 'domcontentloaded' });
+async function login(page, nationalId, url = appUrl) {
+  await page.goto(url, { waitUntil: 'domcontentloaded' });
   await page.locator('form input').nth(0).fill(nationalId);
   await page.locator('form input').nth(1).fill(nationalId.slice(-4));
   await page.getByRole('button', { name: /^Login/i }).click();
@@ -700,6 +719,25 @@ const server = await preview({ preview: { host: '127.0.0.1', port, strictPort: t
 let browser;
 try {
   browser = await chromium.launch({ headless: true });
+
+  const pinContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const pinPage = await pinContext.newPage();
+  await installMocks(pinPage);
+  await pinPage.goto(appUrl, { waitUntil: 'domcontentloaded' });
+  await pinPage.getByRole('button', { name: 'ลืม PIN?' }).click();
+  await pinPage.locator('form input[inputmode=numeric]').fill(userNationalId);
+  await pinPage.locator('form input[type=email]').fill('requester@example.org');
+  await pinPage.getByRole('button', { name: 'ส่งคำขอรีเซต PIN' }).click();
+  await pinPage.getByText('PIN เดิมยังใช้ได้จนกว่าแอดมินจะอนุมัติ').waitFor();
+  await login(pinPage, adminNationalId, appUrl + '/?pinRequest=' + pinRequestId);
+  const approve = pinPage.getByRole('button', { name: 'อนุมัติและรีเซต PIN' });
+  await approve.waitFor();
+  if (await approve.isEnabled()) throw new Error('Approval enabled before identity confirmation');
+  await pinPage.getByText('requester@example.org', { exact: true }).waitFor();
+  await pinPage.getByRole('checkbox', { name: /ตรวจตัวตนผู้ขอ/ }).check();
+  await approve.click();
+  await pinPage.getByText(/ส่งอีเมลแจ้งผู้ขอแล้ว/).waitFor();
+  await pinContext.close();
 
   const invitationContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const invitationPage = await invitationContext.newPage();

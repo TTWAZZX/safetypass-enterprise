@@ -5,9 +5,11 @@ import {
   createSupplierOutsourcePassMessage,
   createWorkPermitPassMessage,
 } from '../api/_lineMessages.js';
+import { pinReviewNotices } from '../api/_pinRecovery.js';
 
 export function createLineMessageFixtures() {
   return {
+    pinRequest: pinReviewNotices('123e4567-e89b-42d3-a456-426614174005').line,
     induction: createInductionPassMessage({
       name: 'ผู้ใช้ทดสอบ', vendor: 'บริษัททดสอบ', score: 10, totalQuestions: 10,
       expiryDate: '2027-07-29T23:59:59.000Z', verificationToken: '123e4567-e89b-42d3-a456-426614174001',

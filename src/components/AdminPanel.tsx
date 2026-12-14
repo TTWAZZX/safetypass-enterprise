@@ -2,6 +2,7 @@ import React, { lazy, Suspense, useState, useEffect } from 'react';
 import { api } from '../services/supabaseApi';
 
 import AsyncState from './AsyncState';
+import AdminPinRequests from './AdminPinRequests';
 
 const AdminDashboard = lazy(() => import('./AdminDashboard'));
 const QuestionManager = lazy(() => import('./QuestionManager'));
@@ -88,7 +89,7 @@ const AdminPanel: React.FC = () => {
     const params = new URLSearchParams(window.location.search);
     const searchParam = params.get('search');
     
-    if (searchParam) {
+    if (searchParam && !params.has('pinRequest')) {
       setSearchQuery(searchParam);
       // ✅ บังคับเปิดหน้า VENDORS (หรือหน้าที่คุณเอาไว้จัดการแบน/ผู้ใช้) ทันที
       setActivePage('VENDORS');
@@ -142,6 +143,7 @@ const AdminPanel: React.FC = () => {
       {/* 🖥️ MAIN CONTENT AREA */}
       <main className="min-w-0 flex-1 p-4 md:p-6 lg:p-8 w-full max-w-full overflow-x-hidden pb-24 md:pb-8 min-h-screen md:min-h-0">
         
+        {activePage === 'DASHBOARD' && <AdminPinRequests />}
         {activePage !== 'DASHBOARD' && (
             <div className="flex flex-col md:flex-row justify-between items-start md:items-end gap-4 mb-6 md:mb-8">
                 <div className="space-y-1">

@@ -11,11 +11,16 @@ vi.mock('../../api/_externalRegistrationEmail.js', async importOriginal => ({
 const nationalId = '1234567890123';
 const userId = '10000000-0000-4000-8000-000000000099';
 const user = { id: userId, email: nationalId + '@safetypass.com' };
-const body = { action: 'forgot-pin', nationalId, email: 'new-address@example.org' };
+const body = { action: 'request-pin-reset', nationalId, email: 'new-address@example.org' };
 const cookie = '__Host-safetypass-recovery=' + 'k'.repeat(43);
 const context = { user_exists: true, is_active: true, user_id: userId, pin_version: 2 };
 const session = { access_token: 'access', refresh_token: 'refresh', user };
 const expiry = new Date(Date.now() + 1800000).toISOString();
+const requestId = '12345678-1234-4abc-abcd-123456789000';
+const admin = { authorization: 'Bearer admin-token' };
+const approve = { action: 'approve-pin-request', requestId, identityVerified: true };
+const mail = vi.mocked(sendExternalRegistrationEmail, { partial: true });
+const adminSession = () => upstream.mockResolvedValueOnce(reply({ id: 'test-admin' })).mockResolvedValueOnce(reply(true));
 const active = { reset_state: 'ACTIVE', expires_at: expiry };
 const upstream = vi.fn();
 const reply = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
@@ -50,58 +55,99 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('PIN recovery on a remembered device', () => {
-  it('binds a temporary credential to the browser and orders notification after activation', async () => {
-    upstream.mockResolvedValueOnce(reply(context)).mockResolvedValueOnce(reply(session))
-      .mockResolvedValueOnce(reply(null)).mockResolvedValueOnce(reply(true));
-    const enrolled = await invoke(login, { nationalId, pin: '381940', rememberForPinRecovery: true });
-    expect(enrolled.body.deviceRegistered).toBe(true);
-    const setCookie = enrolled.setHeader.mock.calls.find(([name]) => name === 'Set-Cookie')![1];
-    expect(setCookie).toContain('HttpOnly; Secure; SameSite=Strict');
-    const token = setCookie.split(';')[0];
-    const saved = JSON.parse(upstream.mock.calls[3][1].body);
-    expect(saved.device_hash_param).toMatch(/^[a-f0-9]{64}$/);
-    expect(JSON.stringify(enrolled.body)).not.toContain(token.split('=')[1]);
-
-    upstream.mockResolvedValueOnce(reply(userId)).mockResolvedValueOnce(reply(user)).mockResolvedValueOnce(reply(active));
-    vi.mocked(sendExternalRegistrationEmail, { partial: true }).mockResolvedValueOnce({ accepted: [body.email] });
-    const result = await invoke(pin, body, token);
-    expect(result.body).toEqual({ ok: true, expiresAt: expiry, emailSent: true });
-    expect(JSON.parse(upstream.mock.calls[4][1].body).device_hash_param).toEqual(saved.device_hash_param);
-    expect(JSON.stringify(upstream.mock.calls)).not.toContain(body.email);
-    const password = JSON.parse(upstream.mock.calls[5][1].body).password;
-    const message = vi.mocked(sendExternalRegistrationEmail).mock.calls[0][0];
-    expect(message.to).toBe(body.email);
-    expect(message.html).toContain('รีเฟรช');
-    expect(message.html).not.toContain(nationalId);
-    expect(message.text).not.toContain(nationalId.slice(-6));
-
-    const resetContext = { ...context, device_pin_reset: true, pin_reset_state: 'ACTIVE', pin_reset_expires_at: expiry };
-    upstream.mockResolvedValueOnce(reply(resetContext));
-    expect((await invoke(login, { nationalId, pin: '890123' })).statusCode).toBe(401);
-    upstream.mockResolvedValueOnce(reply(resetContext)).mockResolvedValueOnce(reply(session)).mockResolvedValueOnce(reply(null));
-    const temporary = await invoke(login, { nationalId, pin: '890123', rememberForPinRecovery: true }, token);
-    expect(JSON.parse(upstream.mock.calls[9][1].body).password).toBe(password);
-    expect(temporary.body.requiresPinUpgrade).toBe(true);
-    expect(temporary.body.deviceRegistered).toBe(false);
+describe('PIN request approval', () => {
+  it('accepts requests without prior enrollment and notifies only admins and the configured LINE group', async () => {
+    vi.stubEnv('LINE_ACCESS_TOKEN', 'mock-line-token');
+    vi.stubEnv('LINE_GROUP_ID', 'configured-group');
+    const recipients = ['one@example.org', 'two@example.org'];
+    upstream.mockResolvedValueOnce(reply({ id: requestId, recipients })).mockResolvedValueOnce(reply({}));
+    mail.mockResolvedValue({ accepted: [recipients[0]] });
+    const result = await invoke(pin, body);
+    expect(result.statusCode).toBe(202);
+    expect(result.body).toEqual({ ok: true });
+    expect(upstream).toHaveBeenCalledTimes(2);
+    expect(upstream.mock.calls[0][0]).toContain('service_request_pin_reset');
+    expect(mail.mock.calls.map(([message]) => message.to)).toEqual(recipients);
+    const push = JSON.parse(upstream.mock.calls[1][1].body);
+    expect(push.to).toBe('configured-group');
+    const link = push.messages[0].contents.footer.contents[0].action.uri;
+    expect(new URL(link).searchParams.get('pinRequest')).toBe(requestId);
+    for (const [message] of mail.mock.calls) expect(message.html).toContain(link);
+    expect(JSON.stringify([push,mail.mock.calls])).not.toContain(nationalId);
+    expect(JSON.stringify([push,mail.mock.calls])).not.toContain(body.email);
   });
 
-  it('does not trust arbitrary email, cross-site requests, or a stale device cookie', async () => {
-    expect((await invoke(pin, body)).statusCode).toBe(403);
-    expect((await invoke(pin, body, cookie, { 'sec-fetch-site': 'cross-site' })).statusCode).toBe(403);
-    expect((await invoke(pin, { ...body, email: 'a@example.org,b@example.org' }, cookie)).statusCode).toBe(400);
-    expect((await invoke(pin, { ...body, nationalId: '123' }, cookie)).statusCode).toBe(400);
+  it('returns the same receipt for duplicate or unknown accounts without alerting admins', async () => {
     upstream.mockResolvedValueOnce(reply(null));
-    expect((await invoke(pin, body, cookie)).statusCode).toBe(403);
+    const result = await invoke(pin, body);
+    expect(result.statusCode).toBe(202);
+    expect(result.body).toEqual({ ok: true });
     expect(upstream).toHaveBeenCalledTimes(1);
-    expect(sendExternalRegistrationEmail).not.toHaveBeenCalled();
+    expect(mail).not.toHaveBeenCalled();
   });
 
-  it('cancels a rejected password update and does not send premature email', async () => {
-    upstream.mockResolvedValueOnce(reply(userId)).mockResolvedValueOnce(reply({}, 422)).mockResolvedValueOnce(reply(null));
-    expect((await invoke(pin, body, cookie)).statusCode).toBe(503);
-    expect(JSON.parse(upstream.mock.calls[2][1].body).cancel_param).toBe(true);
-    expect(sendExternalRegistrationEmail).not.toHaveBeenCalled();
+  it('blocks malformed submissions and retired device reset requests', async () => {
+    expect((await invoke(pin, { ...body, email: 'test@a.com,b@b.org' })).statusCode).toBe(400);
+    expect((await invoke(pin, { ...body, nationalId: '123' })).statusCode).toBe(400);
+    expect((await invoke(pin, body, '', { 'sec-fetch-site': 'cross-site' })).statusCode).toBe(400);
+    expect((await invoke(pin, { ...body, action: 'forgot-pin' }, cookie)).statusCode).toBe(401);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it('rejects group links without admin access and decisions without explicit verification', async () => {
+    for (const action of ['list-pin-requests','approve-pin-request','reject-pin-request','resend-pin-result']) {
+      expect((await invoke(pin, { action, requestId })).statusCode).toBe(401);
+    }
+    upstream.mockResolvedValueOnce(reply(user)).mockResolvedValueOnce(reply(false));
+    expect((await invoke(pin, approve, '', admin)).statusCode).toBe(403);
+    adminSession();
+    expect((await invoke(pin, { ...approve, identityVerified: false }, '', admin)).statusCode).toBe(400);
+    expect(upstream).toHaveBeenCalledTimes(4);
+  });
+
+  it('rejects or ignores duplicate decisions without changing a PIN or sending mail', async () => {
+    adminSession().mockResolvedValueOnce(reply({ state: 'REJECTED' }));
+    expect((await invoke(pin, { action: 'reject-pin-request', requestId }, '', admin)).statusCode).toBe(200);
+    adminSession().mockResolvedValueOnce(reply(null));
+    expect((await invoke(pin, approve, '', admin)).statusCode).toBe(409);
+    expect(upstream).toHaveBeenCalledTimes(6);
+    expect(mail).not.toHaveBeenCalled();
+  });
+
+  it('notifies the stored applicant only after activation, never an address supplied during review', async () => {
+    adminSession().mockResolvedValueOnce(reply({ state: 'PROCESSING', user_id: userId, identity: nationalId }))
+      .mockResolvedValueOnce(reply(user)).mockResolvedValueOnce(reply(active))
+      .mockResolvedValueOnce(reply({ email: body.email, expires_at: expiry })).mockResolvedValueOnce(reply({ sent: true }));
+    mail.mockResolvedValueOnce({ accepted: [body.email] });
+    const result = await invoke(pin, { ...approve, userId: 'other', email: 'other@example.org' }, '', admin);
+    expect(result.body).toEqual({ ok: true, emailSent: true, expiresAt: expiry });
+    expect(upstream.mock.calls[3][0]).toContain('/admin/users/' + userId);
+    expect(upstream.mock.calls[4][0]).toContain('service_activate_admin_pin_reset');
+    expect(upstream.mock.invocationCallOrder[4]).toBeLessThan(mail.mock.invocationCallOrder[0]);
+    expect(mail.mock.calls[0][0].to).toBe(body.email);
+    expect(mail.mock.calls[0][0].html).toContain('อนุมัติ');
+    expect(mail.mock.calls[0][0].text).not.toContain(nationalId.slice(-6));
+    expect(JSON.stringify(result.body)).not.toContain(nationalId);
+  });
+
+  it('never sends a success notice if activation fails', async () => {
+    adminSession().mockResolvedValueOnce(reply({ state: 'PROCESSING', user_id: userId, identity: nationalId }))
+      .mockResolvedValueOnce(reply(user)).mockResolvedValueOnce(reply({}, 503));
+    expect((await invoke(pin, approve, '', admin)).statusCode).toBe(503);
+    expect(mail).not.toHaveBeenCalled();
+  });
+
+  it('resends a failed notification without writing another password', async () => {
+    adminSession().mockResolvedValueOnce(reply({ state: 'PROCESSING', user_id: userId, identity: nationalId }))
+      .mockResolvedValueOnce(reply(user)).mockResolvedValueOnce(reply(active))
+      .mockResolvedValueOnce(reply({ email: body.email, expires_at: expiry }));
+    mail.mockRejectedValueOnce(new Error('SMTP unavailable'));
+    const result = await invoke(pin, approve, '', admin);
+    expect(result.body).toEqual({ ok: true, emailSent: false, expiresAt: expiry });
+    adminSession().mockResolvedValueOnce(reply({ email: body.email, expires_at: expiry })).mockResolvedValueOnce(reply({ sent: true }));
+    mail.mockResolvedValueOnce({ accepted: [body.email] });
+    expect((await invoke(pin, { action: 'resend-pin-result', requestId }, '', admin)).body.emailSent).toBe(true);
+    expect(upstream.mock.calls.filter(([,options]) => options.method === 'PUT')).toHaveLength(1);
   });
 
   it('finishes a pending device reset only after temporary sign-in succeeds', async () => {
@@ -124,30 +170,4 @@ describe('PIN recovery on a remembered device', () => {
     expect(upstream).toHaveBeenCalledTimes(1);
   });
 
-  it('does not block login if the optional device registration is unavailable', async () => {
-    upstream.mockResolvedValueOnce(reply(context)).mockResolvedValueOnce(reply(session))
-      .mockResolvedValueOnce(reply(null)).mockResolvedValueOnce(reply(null, 503));
-    const result = await invoke(login, { nationalId, pin: '381940', rememberForPinRecovery: true });
-    expect(result.statusCode).toBe(200);
-    expect(result.body.deviceRegistered).toBe(false);
-    expect(result.setHeader).not.toHaveBeenCalledWith('Set-Cookie', expect.any(String));
-  });
-
-  it('preserves the successful reset when email delivery fails', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    upstream.mockResolvedValueOnce(reply(userId)).mockResolvedValueOnce(reply(user)).mockResolvedValueOnce(reply(active));
-    vi.mocked(sendExternalRegistrationEmail).mockRejectedValueOnce(new Error('SMTP unavailable'));
-    const result = await invoke(pin, body, cookie);
-    expect(result.body).toEqual({ ok: true, expiresAt: expiry, emailSent: false });
-  });
-
-  it('revokes only the signed-in account, ignoring any target supplied in the body', async () => {
-    const payload = { action: 'revoke-pin-device', userId: 'other' };
-    expect((await invoke(pin, payload)).statusCode).toBe(401);
-    upstream.mockResolvedValueOnce(reply(user)).mockResolvedValueOnce(reply(true));
-    expect((await invoke(pin, payload, '', { authorization: 'Bearer token' })).statusCode).toBe(200);
-    expect(JSON.parse(upstream.mock.calls[1][1].body)).toEqual({
-      user_id_param: userId, national_id_param: nationalId, device_hash_param: null,
-    });
-  });
 });

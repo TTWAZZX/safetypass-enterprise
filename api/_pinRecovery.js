@@ -1,82 +1,129 @@
 import {
-  getAuthPinPepper, getSupabaseServiceConfig, isRateLimited, requireAuthenticatedUser, serviceRpc,
+  getAuthPinPepper, getSupabaseServiceConfig, isRateLimited, requireAdminUser, serviceRpc,
 } from './_auth.js';
-import {
-  deviceHash, devicePassword, finishDeviceReset, readRecoveryDevice, setRecoveryCookie, setRecoveryDevice,
-} from './_pinDevice.js';
+import { activateTemporaryPin } from './_adminPinReset.js';
 import { renderPinResetNotice } from './_pinResetEmail.js';
-import { sendExternalRegistrationEmail } from './_externalRegistrationEmail.js';
+import { emailLayout, MAIN_SYSTEM_LOGIN_URL, sendExternalRegistrationEmail } from './_externalRegistrationEmail.js';
+import { pushLineNotification } from './_lineClient.js';
 
-export async function handleRevokePinDevice(req, res) {
-  const auth = await requireAuthenticatedUser(req, res);
-  if (!auth) return;
-  const nationalId = auth.user?.email?.match(/^(\d{13})@safetypass\.com$/)?.[1];
-  if (!nationalId || !auth.user.id) return res.status(403).json({ ok: false });
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const validEmail = value => typeof value === 'string' && value.length <= 254
+  && /^[a-z0-9_+.-]{1,64}@[a-z0-9.-]+\.[a-z]{2,}$/i.test(value)
+  && !/@safetypass\.com$/i.test(value) && !value.includes('..');
+
+export function pinReviewNotices(requestId) {
+  if (!uuid.test(requestId)) throw new Error('Invalid request reference');
+  const url = new URL(MAIN_SYSTEM_LOGIN_URL);
+  if (url.protocol !== 'https:') throw new Error('HTTPS required');
+  url.searchParams.set('pinRequest', requestId);
+  const title = 'คำขอรีเซต PIN #' + requestId.slice(0, 8).toUpperCase();
+  const intro = 'กรุณาเข้าสู่ระบบด้วยบัญชีแอดมิน ตรวจสอบตัวตนผู้ขอและยืนยันอีเมลก่อนอนุมัติ คำขอมีอายุ 24 ชั่วโมง';
+  const label = 'ตรวจสอบและอนุมัติ';
+  return {
+    email: {
+      subject: '[TSH CTR GatePass] ' + title,
+      text: title + '\n' + intro + '\n' + url.href,
+      html: emailLayout({
+        eyebrow: 'TSH CTR GatePass', title, intro,
+        body: '<p>หลังอนุมัติ ระบบจะส่งผลให้ผู้ขอทางอีเมล และ PIN ชั่วคราวจะใช้ได้ 30 นาที</p>',
+        action: { label, url: url.href },
+      }),
+    },
+    line: {
+      type: 'flex', altText: title,
+      contents: {
+        type: 'bubble',
+        header: { type: 'box', layout: 'vertical', backgroundColor: '#102141', contents: [
+          { type: 'text', text: 'TSH CTR GatePass', size: 'sm', color: '#93C5FD', weight: 'bold' },
+          { type: 'text', text: title, size: 'lg', color: '#FFFFFF', weight: 'bold', wrap: true, margin: 'md' },
+        ] },
+        body: { type: 'box', layout: 'vertical', contents: [
+          { type: 'text', text: intro, color: '#334155', wrap: true, size: 'sm' },
+        ] },
+        footer: { type: 'box', layout: 'vertical', contents: [
+          { type: 'button', style: 'primary', color: '#1D4ED8', action: { type: 'uri', label, uri: url.href } },
+        ] },
+      },
+    },
+  };
+}
+
+async function notifyAdmins({ id, recipients }) {
+  const { email, line } = pinReviewNotices(id);
+  const accessToken = process.env.LINE_ACCESS_TOKEN?.trim();
+  const group = process.env.LINE_GROUP_ID?.trim();
+  const deliveries = await Promise.allSettled([
+    ...recipients.map(to => sendExternalRegistrationEmail({ to, ...email })),
+    ...(accessToken && group ? [pushLineNotification({
+      accessToken, destinations: [{ kind: 'group', id: group }], flow: 'pin-request', message: line,
+      fetchImpl: (url, options) => fetch(url, { ...options, signal: AbortSignal.timeout(8000) }),
+    })] : []),
+  ]);
+  if (!recipients.length || !group || !accessToken || deliveries.some(d => d.status === 'rejected'
+      || (Array.isArray(d.value) ? !d.value[0]?.ok : !d.value.accepted?.length))) {
+    console.error('Incomplete PIN request notification', id);
+  }
+}
+
+export async function handlePinRequest(req, res) {
+  const { nationalId } = req.body;
+  const email = typeof req.body.email === 'string' ? req.body.email.trim() : '';
+  if (typeof nationalId !== 'string' || !/^\d{13}$/.test(nationalId) || !validEmail(email)
+      || !/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')
+      || (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin')) {
+    return res.status(400).json({ ok: false });
+  }
   try {
-    const ok = await setRecoveryDevice(getSupabaseServiceConfig(), res, auth.user.id, nationalId, null, false);
-    return res.status(ok ? 200 : 403).json({ ok });
+    const ip = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    if (await isRateLimited(`pin-request:${ip}`, 5000)) return res.status(429).json({ ok: false });
+    const request = await serviceRpc(getSupabaseServiceConfig(), 'service_request_pin_reset', {
+      national_id_param: nationalId, email_param: email,
+    });
+    if (request) await notifyAdmins(request).catch(() => console.error('PIN request notification unavailable'));
+    return res.status(202).json({ ok: true });
   } catch {
     return res.status(503).json({ ok: false });
   }
 }
 
-export async function handleForgotPin(req, res) {
-  const { nationalId } = req.body;
-  const email = typeof req.body.email === 'string' ? req.body.email.trim() : '';
-  if (typeof nationalId !== 'string' || !/^\d{13}$/.test(nationalId)
-      || email.length > 254 || !/^[a-z0-9_+.-]{1,64}@[a-z0-9.-]+\.[a-z]{2,}$/i.test(email)
-      || /@safetypass\.com$/i.test(email) || email.includes('..')) {
-    return res.status(400).json({ ok: false });
-  }
-  const rejectDevice = () => res.status(403).json({ ok: false });
-  const device = readRecoveryDevice(req);
-  if (!device || !/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')
-      || (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin')) {
-    return rejectDevice();
-  }
+async function sendResult(config, params) {
+  const payload = await serviceRpc(config, 'service_pin_result_mail', { ...params, delivered_param: false });
+  if (!validEmail(payload?.email) || !(Date.parse(payload.expires_at) > Date.now())) return false;
+  const delivery = await sendExternalRegistrationEmail({
+    to: payload.email, ...renderPinResetNotice({ expiresAt: payload.expires_at }),
+  });
+  if (delivery.accepted?.length !== 1) return false;
+  const result = await serviceRpc(config, 'service_pin_result_mail', { ...params, delivered_param: true });
+  return result?.sent === true;
+}
 
+export async function handlePinReview(req, res) {
+  const auth = await requireAdminUser(req, res);
+  if (!auth) return;
+  const { action, requestId, identityVerified } = req.body;
   try {
-    const ip = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-    if (await isRateLimited(`forgot-pin:${ip}`, 1500)) return res.status(429).json({ ok: false });
     const config = getSupabaseServiceConfig();
-    const pepper = getAuthPinPepper();
-    const hash = deviceHash(nationalId, device, pepper);
-    const userId = await serviceRpc(config, 'service_begin_device_pin_reset', {
-      national_id_param: nationalId, device_hash_param: hash,
-    });
-    if (!userId || !/^[a-f0-9-]{36}$/i.test(userId)) return rejectDevice();
-
-    const updated = await fetch(`${config.url}/auth/v1/admin/users/${userId}`, {
-      method: 'PUT',
-      headers: {
-        apikey: config.serviceKey, Authorization: `Bearer ${config.serviceKey}`, 'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        password: devicePassword(nationalId, device, pepper),
-        user_metadata: { password_scheme: 'pin-v2-device-reset', must_change_pin: true },
-      }),
-    });
-    if (!updated.ok) {
-      if (updated.status < 500) await finishDeviceReset(config, userId, hash, true);
-      return res.status(503).json({ ok: false });
+    if (action === 'list-pin-requests') {
+      const requests = await serviceRpc(config, 'service_list_pin_requests', { actor_id_param: auth.user.id });
+      if (!Array.isArray(requests)) throw new Error('Request list unavailable');
+      return res.status(200).json({ requests });
     }
-    const result = await finishDeviceReset(config, userId, hash);
-    if (result?.reset_state !== 'ACTIVE' || !(Date.parse(result.expires_at) > Date.now())) {
-      return res.status(503).json({ ok: false });
+    const approve = action === 'approve-pin-request';
+    if (typeof requestId !== 'string' || !uuid.test(requestId) || (approve && identityVerified !== true)) {
+      return res.status(400).json({ ok: false });
     }
-
-    // This address is notification-only. Never store it on the account.
-    const expiresAt = result.expires_at;
-    setRecoveryCookie(res, device, 1800);
-    let emailSent = false;
-    try {
-      const notice = renderPinResetNotice({ expiresAt });
-      const delivery = await sendExternalRegistrationEmail({ to: email, ...notice });
-      emailSent = delivery.accepted?.length === 1;
-    } catch {
-      // The PIN has already changed. Do not invite another reset or log the recipient.
-      console.error('PIN reset notification could not be delivered');
+    const params = { actor_id_param: auth.user.id, request_id_param: requestId };
+    if (action === 'resend-pin-result') {
+      const emailSent = await sendResult(config, params);
+      return res.status(emailSent ? 200 : 409).json({ ok: emailSent, emailSent });
     }
+    const pepper = approve ? getAuthPinPepper() : null;
+    const decision = await serviceRpc(config, 'service_review_pin_request', { ...params, approve_param: approve });
+    if (!decision) return res.status(409).json({ ok: false });
+    if (!approve) return res.status(200).json({ ok: true });
+    if (decision.state !== 'PROCESSING' || !decision.user_id) throw new Error('Invalid request state');
+    const expiresAt = await activateTemporaryPin(config, pepper, auth.user.id, decision.user_id, decision.identity);
+    const emailSent = await sendResult(config, params).catch(() => false);
     return res.status(200).json({ ok: true, expiresAt, emailSent });
   } catch {
     return res.status(503).json({ ok: false });

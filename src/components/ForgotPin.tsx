@@ -7,7 +7,7 @@ type Props = { initialId: string; onBack: (nationalId: string) => void };
 export default function ForgotPin({ initialId, onBack }: Props) {
   const [nationalId, setNationalId] = useState(initialId);
   const [email, setEmail] = useState('');
-  const [result, setResult] = useState<{ expiresAt: string; emailSent: boolean } | null>(null);
+  const [sent, setSent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -17,7 +17,8 @@ export default function ForgotPin({ initialId, onBack }: Props) {
     setBusy(true);
     setError('');
     try {
-      setResult(await api.resetForgottenPin(nationalId, email));
+      await api.requestPinReset(nationalId, email);
+      setSent(true);
     } catch (err) {
       setError(err instanceof Error && !(err instanceof TypeError) ? err.message
         : 'ไม่สามารถยืนยันผลได้ กรุณาตรวจสอบการเชื่อมต่อและอีเมล หรือติดต่อเจ้าหน้าที่ Safety');
@@ -31,24 +32,19 @@ export default function ForgotPin({ initialId, onBack }: Props) {
 
   return <section className="relative z-10 space-y-5 text-left text-sm leading-relaxed text-slate-700">
     <div className="text-center">
-      {result ? <CheckCircle2 className="mx-auto mb-3 text-emerald-600" size={40} /> : <KeyRound className="mx-auto mb-3 text-blue-600" size={36} />}
-      <h2 className="text-xl font-black text-slate-900" aria-live="polite">{result ? 'รีเซต PIN สำเร็จแล้ว' : 'ลืม PIN'}</h2>
+      {sent ? <CheckCircle2 className="mx-auto mb-3 text-emerald-600" size={40} /> : <KeyRound className="mx-auto mb-3 text-blue-600" size={36} />}
+      <h2 className="text-xl font-black text-slate-900" aria-live="polite">{sent ? 'ส่งคำขอแล้ว' : 'ลืม PIN'}</h2>
     </div>
-    {result ? <>
-      <div className="space-y-2 rounded-2xl bg-emerald-50 p-4 text-emerald-900" role="status">
-        <p>ใช้<strong>เลขท้ายบัตรประชาชน 6 หลัก</strong> เป็น PIN ชั่วคราวได้ภายใน 30 นาที</p>
-        <p className="font-bold">หมดอายุ {new Date(result.expiresAt).toLocaleString('th-TH', {
-          timeZone: 'Asia/Bangkok', dateStyle: 'medium', timeStyle: 'short',
-        })} น. (เวลาไทย)</p>
+    {sent ? <>
+      <div className="space-y-2 rounded-2xl bg-blue-50 p-4 text-blue-900" role="status">
+        <p>หากข้อมูลตรงกับบัญชี แอดมินจะตรวจสอบคำขอของคุณ</p>
+        <p><strong>PIN เดิมยังใช้ได้จนกว่าแอดมินจะอนุมัติ</strong></p>
       </div>
-      <p className={result.emailSent ? 'text-slate-700' : 'text-amber-800'}>
-        {result.emailSent ? 'ส่งรายละเอียดไปยังอีเมลที่ระบุแล้ว' : 'ส่งอีเมลไม่สำเร็จ แต่ใช้ PIN ชั่วคราวได้เลย ไม่ต้องรีเซตซ้ำ'}
-      </p>
-      <p>ใช้เบราว์เซอร์เดิมบนเครื่องนี้ หากเปิดหน้าเข้าสู่ระบบค้างไว้ ให้รีเฟรช 1 ครั้งก่อนกรอกข้อมูล แล้วตั้ง PIN ใหม่หลังเข้าสู่ระบบ</p>
-      <p className="text-xs text-slate-600">หากต้องการกู้ PIN ได้อีก ให้เลือกจำเครื่องอีกครั้งเมื่อเข้าสู่ระบบด้วย PIN ใหม่</p>
+      <p>เมื่ออนุมัติแล้ว ระบบจะส่งวิธีเข้าสู่ระบบและเวลาหมดอายุไปที่ <strong className="break-all">{email}</strong></p>
+      <p>PIN ชั่วคราวใช้ได้ 30 นาทีหลังอนุมัติ หากไม่ได้รับอีเมล โปรดตรวจสอบจดหมายขยะหรือติดต่อเจ้าหน้าที่ Safety</p>
       <button className={primary} onClick={() => onBack(nationalId)}>กลับไปเข้าสู่ระบบ</button>
     </> : <form onSubmit={reset} className="space-y-4">
-      <p className="rounded-2xl bg-blue-50 p-4 text-blue-900">ใช้เบราว์เซอร์ที่เคยเลือก “จำเครื่องนี้ไว้กู้ PIN” หากยังไม่ได้เปิดไว้ ไม่มีอีเมล หรือเปลี่ยนเครื่อง กรุณาติดต่อเจ้าหน้าที่ Safety เพื่อรีเซต PIN</p>
+      <p className="rounded-2xl bg-blue-50 p-4 text-blue-900">กรอกข้อมูลเพื่อให้แอดมินตรวจสอบ เมื่ออนุมัติแล้ว คุณจะได้รับอีเมลแจ้งวิธีตั้ง PIN ใหม่ หากไม่มีอีเมล กรุณาติดต่อเจ้าหน้าที่ Safety</p>
       <label className="block font-bold">เลขบัตรประชาชน 13 หลัก
         <input className={input} required inputMode="numeric" pattern="[0-9]{13}" maxLength={13} autoComplete="off"
           disabled={busy} value={nationalId} onChange={e => setNationalId(e.target.value.replace(/\D/g, ''))} />
@@ -57,10 +53,10 @@ export default function ForgotPin({ initialId, onBack }: Props) {
         <input className={input} required type="email" maxLength={254} autoComplete="email" placeholder="name@example.com"
           disabled={busy} aria-describedby="pin-email-hint" value={email} onChange={e => setEmail(e.target.value)} />
       </label>
-      <p id="pin-email-hint" className="flex items-start gap-2 text-xs text-slate-600"><Mail size={16} className="shrink-0" />ใช้เพื่อแจ้งผลครั้งนี้เท่านั้น ไม่ผูกกับบัญชี</p>
+      <p id="pin-email-hint" className="flex items-start gap-2 text-xs text-slate-600"><Mail size={16} className="shrink-0" />ใช้อีเมลที่คุณเปิดอ่านได้ ไม่ต้องผูกกับบัญชี</p>
       {error && <p className="rounded-xl bg-red-50 p-3 text-red-800" role="alert">{error}</p>}
       <button className={primary} disabled={busy}>
-        {busy && <Loader2 size={18} className="animate-spin" />}{busy ? 'กำลังรีเซต PIN…' : 'รีเซต PIN'}
+        {busy && <Loader2 size={18} className="animate-spin" />}{busy ? 'กำลังส่งคำขอ…' : 'ส่งคำขอรีเซต PIN'}
       </button>
       <button type="button" disabled={busy} onClick={() => onBack(nationalId)}
         className="flex min-h-11 w-full items-center justify-center gap-2 font-bold text-blue-700">

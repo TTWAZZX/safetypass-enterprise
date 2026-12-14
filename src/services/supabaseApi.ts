@@ -16,7 +16,6 @@ import {
 export interface AuthLoginResult {
   user: User;
   requiresPinUpgrade: boolean;
-  deviceRegistered?: boolean;
 }
 
 interface RegistrationProof {
@@ -139,34 +138,41 @@ export const api = {
       1. AUTH & REGISTRATION (HYBRID SECURITY MODE 🔒)
   ===================================================== */
 
-  resetForgottenPin: async (nationalId: string, email: string): Promise<{ expiresAt: string; emailSent: boolean }> => {
+  requestPinReset: async (nationalId: string, email: string): Promise<void> => {
     const response = await fetch('/api/set-auth-pin', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'forgot-pin', nationalId, email: email.trim() }),
+      body: JSON.stringify({ action: 'request-pin-reset', nationalId, email: email.trim() }),
     });
     if (response.status === 400) throw new Error('กรุณาตรวจสอบเลขบัตรประชาชนและอีเมลอีกครั้ง');
-    if (response.status === 403) throw new Error('ยืนยันบัญชีบนเครื่องนี้ไม่ได้ กรุณาตรวจสอบเลขบัตรและใช้เบราว์เซอร์ที่เคยเลือกให้จำเครื่องไว้ หรือติดต่อเจ้าหน้าที่ Safety');
     if (response.status === 429) throw new Error('กรุณารอสักครู่แล้วลองอีกครั้ง');
+    if (response.status !== 202 || !(await response.json().catch(() => null))?.ok) {
+      throw new Error('ไม่สามารถยืนยันการส่งคำขอได้ กรุณาลองใหม่หรือติดต่อเจ้าหน้าที่ Safety');
+    }
+  },
+
+  managePinRequests: async (
+    action: 'list-pin-requests' | 'approve-pin-request' | 'reject-pin-request' | 'resend-pin-result',
+    requestId?: string, identityVerified = false,
+  ) => {
+    const { data: { session } } = await supabase.auth.getSession();
+    if (!session) throw new Error('กรุณาเข้าสู่ระบบด้วยบัญชีแอดมิน');
+    const response = await fetch('/api/set-auth-pin', {
+      method: 'POST', cache: 'no-store',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
+      body: JSON.stringify({ action, requestId, identityVerified }),
+    });
     const result = await response.json().catch(() => null);
-    if (!response.ok || result?.ok !== true || !Number.isFinite(Date.parse(result.expiresAt))) {
-      throw new Error('ยังยืนยันผลรีเซตไม่ได้ กรุณารอ 30 วินาทีแล้วลองเข้าสู่ระบบด้วยเลขท้ายบัตร 6 หลัก หรือติดต่อเจ้าหน้าที่ Safety');
+    if (response.status === 409) throw new Error(action === 'resend-pin-result'
+      ? 'ยังส่งซ้ำไม่ได้ กรุณารอ 30 วินาทีหรือตรวจสอบว่า PIN ยังไม่หมดอายุ'
+      : 'คำขอหมดอายุหรือมีผู้ดำเนินการแล้ว');
+    if (!response.ok || !result || (!result.ok && !Array.isArray(result.requests))) {
+      throw new Error('ไม่สามารถดำเนินการได้ กรุณาตรวจสิทธิ์แอดมินและโหลดรายการใหม่');
     }
     return result;
   },
 
-  revokePinDevice: async (): Promise<void> => {
-    const { data: { session } } = await supabase.auth.getSession();
-    if (!session) throw new Error('กรุณาเข้าสู่ระบบอีกครั้ง');
-    const response = await fetch('/api/set-auth-pin', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
-      body: JSON.stringify({ action: 'revoke-pin-device' }),
-    });
-    if (!response.ok || (await response.json())?.ok !== true) throw new Error('ปิดการกู้ PIN ไม่สำเร็จ');
-  },
-
-  login: async (nationalId: string, pin?: string, rememberForPinRecovery = false): Promise<AuthLoginResult> => {
+  login: async (nationalId: string, pin?: string): Promise<AuthLoginResult> => {
 
     // 🔥 1. PRE-CHECK: ด่านตรวจก่อนเข้า Auth
     // วิ่งไปเช็คในตาราง users ก่อนว่า แอดมินสร้างชื่อคนนี้รอไว้หรือยัง?
@@ -187,7 +193,7 @@ export const api = {
     const response = await fetch('/api/auth-login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ nationalId, pin, ...(rememberForPinRecovery && { rememberForPinRecovery }) }),
+      body: JSON.stringify({ nationalId, pin }),
     });
     const loginResult = await response.json().catch(() => null);
     let authError: Error | null = response.ok ? null : new Error(loginResult?.message || 'Invalid login credentials');
@@ -304,7 +310,6 @@ export const api = {
         vendor_id: userData.vendor_id,
       } as unknown as User,
       requiresPinUpgrade,
-      deviceRegistered: loginResult?.deviceRegistered === true,
     }
   },
 

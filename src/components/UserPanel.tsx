@@ -74,19 +74,6 @@ interface UserPanelProps {
 const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
   const { t, language } = useTranslation();
   const { showToast } = useToastContext();
-  const [revokingDevice, setRevokingDevice] = useState(false);
-  const revokeRecoveryDevice = async () => {
-    if (!window.confirm('ปิดการกู้ PIN บนเครื่องที่เคยจำไว้หรือไม่? คุณสามารถเปิดใหม่ได้ตอนเข้าสู่ระบบครั้งถัดไป')) return;
-    setRevokingDevice(true);
-    try {
-      await mockApi.revokePinDevice();
-      showToast('ปิดการกู้ PIN บนเครื่องที่เคยจำไว้แล้ว', 'success');
-    } catch {
-      showToast('ปิดการกู้ PIN ไม่สำเร็จ กรุณาลองอีกครั้ง', 'error');
-    } finally {
-      setRevokingDevice(false);
-    }
-  };
 
   const [activeStage, setActiveStage] = useState<'IDLE' | 'INDUCTION' | 'WORK_PERMIT' | 'SUPPLIER_OUTSOURCE'>('IDLE');
   const [activePermit, setActivePermit] = useState<WorkPermitSession | null>(null);
@@ -739,15 +726,6 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
               </div>
           </div>
         </div>
-
-        <details className="rounded-2xl border border-slate-200 bg-white px-5 text-sm text-slate-700">
-          <summary className="cursor-pointer py-4 font-bold text-blue-700">จัดการเครื่องสำหรับกู้ PIN</summary>
-          <p>เลือก “จำเครื่องนี้ไว้กู้ PIN” ตอนเข้าสู่ระบบด้วย PIN ส่วนตัว 6 หลัก ใช้ได้ 1 ครั้งใน 180 วันบนเบราว์เซอร์ล่าสุดที่เลือก หากเปลี่ยน PIN หรือล้างคุกกี้ ให้เลือกจำเครื่องใหม่</p>
-          <button type="button" disabled={revokingDevice} onClick={revokeRecoveryDevice}
-            className="my-3 min-h-11 rounded-xl bg-red-50 px-4 font-bold text-red-700 disabled:opacity-60">
-            {revokingDevice ? 'กำลังปิด…' : 'ปิดการกู้ PIN บนเครื่องที่เคยจำไว้'}
-          </button>
-        </details>
 
         <UserReadinessSummary
           language={language}

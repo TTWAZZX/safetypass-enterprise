@@ -5,19 +5,6 @@ import { createSecurePinPassword } from './_pin.js';
 
 const safeJson = async (response) => response.json().catch(() => null);
 
-const authorizedRpc = async (auth, name, body) => {
-  const response = await fetch(`${auth.config.url}/rest/v1/rpc/${name}`, {
-    method: 'POST',
-    headers: {
-      apikey: auth.config.anonKey,
-      Authorization: auth.authorization,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(body),
-  });
-  return { ok: response.ok, data: await safeJson(response) };
-};
-
 const serviceRpc = async (config, name, body) => {
   const response = await fetch(`${config.url}/rest/v1/rpc/${name}`, {
     method: 'POST',
@@ -102,42 +89,43 @@ export const handleAdminResetUserPin = async (req, res) => {
       return res.status(400).json({ message });
     }
 
-    const nationalId = emailMatch[1];
-    const temporaryPin = nationalId.slice(-6);
-    const password = createSecurePinPassword(nationalId, temporaryPin, pepper);
-    const passwordResponse = await fetch(`${config.url}/auth/v1/admin/users/${resetUserId}`, {
-      method: 'PUT',
-      headers: {
-        apikey: config.serviceKey,
-        Authorization: `Bearer ${config.serviceKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        password,
-        user_metadata: {
-          ...(targetAuthUser.user_metadata || {}),
-          password_scheme: 'pin-v2-admin-reset',
-          must_change_pin: true,
-        },
-      }),
-    });
-    if (!passwordResponse.ok) {
-      return res.status(503).json({ message: 'Unable to update the temporary authentication PIN; retry the reset' });
-    }
-
-    const activated = await serviceRpc(config, 'service_activate_admin_pin_reset', {
-      actor_id_param: auth.user.id,
-      user_id_param: resetUserId,
-    });
-    if (!activated.ok || activated.data?.reset_state !== 'ACTIVE') {
-      return res.status(503).json({ message: 'PIN was prepared but reset activation failed; retry the reset' });
-    }
-
-    return res.status(200).json({
-      ok: true,
-      expiresAt: activated.data.expires_at,
-    });
+    const expiresAt = await activateTemporaryPin(config, pepper, auth.user.id, resetUserId, emailMatch[1], targetAuthUser.user_metadata);
+    return res.status(200).json({ ok: true, expiresAt });
   } catch {
     return res.status(503).json({ message: 'PIN reset service is unavailable' });
   }
 };
+
+export async function activateTemporaryPin(config, pepper, actorId, resetUserId, nationalId, metadata = {}) {
+  if (!/^\d{13}$/.test(nationalId)) throw new Error('Invalid account identity');
+  const temporaryPin = nationalId.slice(-6);
+  const password = createSecurePinPassword(nationalId, temporaryPin, pepper);
+  const passwordResponse = await fetch(`${config.url}/auth/v1/admin/users/${resetUserId}`, {
+    method: 'PUT',
+    headers: {
+      apikey: config.serviceKey,
+      Authorization: `Bearer ${config.serviceKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      password,
+      user_metadata: {
+        ...metadata,
+        password_scheme: 'pin-v2-admin-reset',
+        must_change_pin: true,
+      },
+    }),
+  });
+  if (!passwordResponse.ok) {
+    throw new Error('Unable to update the temporary authentication PIN; retry the reset');
+  }
+
+  const activated = await serviceRpc(config, 'service_activate_admin_pin_reset', {
+    actor_id_param: actorId,
+    user_id_param: resetUserId,
+  });
+  if (!activated.ok || activated.data?.reset_state !== 'ACTIVE') {
+    throw new Error('PIN was prepared but reset activation failed; retry the reset');
+  }
+  return activated.data.expires_at;
+}

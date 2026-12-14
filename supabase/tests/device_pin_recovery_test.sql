@@ -13,7 +13,8 @@ begin
   loop
     assert not has_function_privilege('anon', rpc, 'EXECUTE');
     assert not has_function_privilege('authenticated', rpc, 'EXECUTE');
-    assert has_function_privilege('service_role', rpc, 'EXECUTE');
+    -- Only completion of a previously issued temporary PIN remains available.
+    assert has_function_privilege('service_role', rpc, 'EXECUTE') = (rpc like 'service_finish%');
   end loop;
   insert into auth.users(id,email,raw_user_meta_data) values(uid,nid || '@safetypass.com','{}');
   insert into public.users(id,national_id,name,role,pdpa_agreed,is_active,national_id_hash,national_id_fingerprint)

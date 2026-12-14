@@ -4,7 +4,7 @@ import {
 } from './_auth.js';
 import { createSecurePinPassword } from './_pin.js';
 import {
-  deviceHash, devicePassword, finishDeviceReset, readRecoveryDevice, setRecoveryDevice,
+  deviceHash, devicePassword, finishDeviceReset, readRecoveryDevice,
 } from './_pinDevice.js';
 
 const safeJson = async (response) => response.json().catch(() => null);
@@ -187,18 +187,7 @@ export default async function handler(req, res) {
       requiresProfileRepair = false;
     }
 
-    const remember = req.body.rememberForPinRecovery === true;
-    let deviceRegistered = false;
-    if (remember && authenticatedUserId && authenticatedUserId === profileUserId
-        && resetState === 'NONE' && isSecurePin && pin !== nationalId.slice(-6)
-        && !context.pin_setup_required && req.headers['sec-fetch-site'] !== 'cross-site') {
-      // Optional enrollment failures must not prevent a verified login.
-      deviceRegistered = await setRecoveryDevice(
-        serviceConfig, res, authenticatedUserId, nationalId, pinPepper, true,
-      ).catch(() => false);
-    }
     return res.status(200).json({
-      ...(remember ? { deviceRegistered } : {}),
       accessToken: login.access_token,
       refreshToken: login.refresh_token,
       requiresPinUpgrade: isTemporaryResetPin || context.pin_setup_required === true
