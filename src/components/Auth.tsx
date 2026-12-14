@@ -12,6 +12,8 @@ import {
   Search, CheckCircle, Eye, EyeOff
 } from 'lucide-react';
 import PrivacyPolicyModal from './PrivacyPolicyModal';
+import ForgotPin from './ForgotPin';
+import { useToastContext } from './ToastProvider';
 import { addOneYearIsoDate } from '../utils/accessDates';
 import ProgressSteps from './ProgressSteps';
 import {
@@ -45,7 +47,9 @@ const PinVisibilityButton: React.FC<{
 
 const Auth: React.FC<AuthProps> = ({ onLogin }) => {
   const { t } = useTranslation();
-  const [mode, setMode] = useState<'LOGIN' | 'REGISTER'>('LOGIN');
+  const { showToast } = useToastContext();
+  const [mode, setMode] = useState<'LOGIN' | 'REGISTER' | 'RECOVER'>('LOGIN');
+  const [rememberDevice, setRememberDevice] = useState(false);
   
   // Login State
   const [loginId, setLoginId] = useState('');
@@ -314,17 +318,22 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
     setError("");
     setInfoMsg("");
     try {
-      const result = await api.login(normalizedLoginId, loginPin || undefined);
+      const result = await api.login(normalizedLoginId, loginPin || undefined, rememberDevice);
       const user = result.user;
 
       if (result.requiresPinUpgrade) {
         setPendingPinUpgradeUser(user);
+        setRememberDevice(false);
         setNewPin('');
         setNewPinConfirmation('');
         setInfoMsg('เพื่อความปลอดภัย กรุณาตั้ง PIN ใหม่ 6 หลักก่อนเข้าใช้งาน');
         return;
       }
       
+      if (rememberDevice && user.role === 'USER') {
+        if (result.deviceRegistered) showToast('จำเครื่องนี้ไว้กู้ PIN แล้ว ใช้ได้ 1 ครั้ง ภายใน 180 วัน', 'success');
+        else showToast('เข้าสู่ระบบสำเร็จ แต่ยังไม่ได้เปิดการกู้ PIN บนเครื่องนี้', 'warning');
+      }
       onLogin(user);
     } catch (err: any) {
       const errorMsg = err.message || '';
@@ -451,7 +460,11 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
       <div className="bg-white p-6 md:p-8 rounded-[2.5rem] shadow-xl shadow-slate-200/50 w-full max-w-md border border-slate-100 relative overflow-hidden">
         
         {/* Toggle Switcher */}
-        {!pendingPinUpgradeUser && <div className="flex bg-slate-100 p-1.5 rounded-[1.2rem] mb-6 relative z-10">
+        {mode === 'RECOVER' && <ForgotPin initialId={loginId} onBack={(id) => {
+          setLoginId(id);
+          setMode('LOGIN');
+        }} />}
+        {!pendingPinUpgradeUser && mode !== 'RECOVER' && <div className="flex bg-slate-100 p-1.5 rounded-[1.2rem] mb-6 relative z-10">
           <button 
             type="button"
             onClick={() => { setMode('LOGIN'); setError(''); }}
@@ -461,14 +474,14 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
           </button>
           <button 
             type="button"
-            onClick={() => { setMode('REGISTER'); setError(''); }}
+            onClick={() => { setMode('REGISTER'); setError(''); setRememberDevice(false); }}
             className={`flex-1 py-2.5 rounded-xl text-[11px] font-black uppercase tracking-widest transition-all ${mode === 'REGISTER' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-600'}`}
           >
             {t('auth.register')}
           </button>
         </div>}
 
-        <div className="mb-6 text-center relative z-10">
+        {mode !== 'RECOVER' && <div className="mb-6 text-center relative z-10">
           <div className="w-14 h-14 bg-blue-50 text-blue-600 rounded-2xl flex items-center justify-center mx-auto mb-4 border border-blue-100 shadow-inner">
             {pendingPinUpgradeUser ? <ShieldCheck size={24} /> : mode === 'LOGIN' ? <LogIn size={24} /> : <UserPlus size={24} />}
           </div>
@@ -478,7 +491,7 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
           <div className="text-[10px] text-slate-600 font-bold uppercase tracking-widest mt-1.5 flex items-center justify-center gap-1.5">
             <ShieldCheck size={12} className="text-blue-500" /> Security Passport Verification
           </div>
-        </div>
+        </div>}
 
         {pendingPinUpgradeUser && (
           <form onSubmit={handlePinUpgrade} className="space-y-4 relative z-10">
@@ -561,6 +574,21 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
               </div>
               <p className="text-[8px] font-bold text-slate-600 ml-1">ผู้ใช้เดิมใช้เลข 4 หลักท้ายบัตรประชาชนเพื่อย้ายบัญชีครั้งแรก</p>
             </div>
+            <div className="flex flex-wrap items-center justify-between gap-x-2">
+              <label className="flex min-h-11 cursor-pointer items-center gap-2 text-xs font-bold text-slate-700">
+                <input type="checkbox" className="h-4 w-4 accent-blue-600" checked={rememberDevice}
+                  disabled={loading} onChange={event => setRememberDevice(event.target.checked)} />
+                จำเครื่องนี้ไว้กู้ PIN
+              </label>
+              <button type="button" disabled={loading} className="min-h-11 px-1 text-sm font-bold text-blue-700 hover:underline"
+                onClick={() => {
+                  setLoginPin(''); setShowLoginPin(false); setRememberDevice(false);
+                  setInfoMsg(''); setError(''); setMode('RECOVER');
+                }}>ลืม PIN?</button>
+            </div>
+            {rememberDevice && <p className="rounded-xl bg-amber-50 p-3 text-left text-xs leading-relaxed text-amber-900">
+              เลือกเฉพาะเครื่องส่วนตัว ผู้ที่ใช้เครื่องนี้และรู้เลขบัตรจะรีเซต PIN ได้แม้ออกจากระบบแล้ว ใช้ได้ 1 ครั้งใน 180 วัน เฉพาะเครื่องล่าสุดที่เลือกเมื่อเข้าสู่ระบบด้วย PIN ส่วนตัว 6 หลัก
+            </p>}
             
             <button disabled={loading} className="w-full bg-blue-600 hover:bg-blue-700 text-white font-black py-4 rounded-2xl shadow-lg shadow-blue-100 transition-all flex items-center justify-center gap-2 disabled:opacity-50 active:scale-95 text-xs uppercase tracking-widest">
                 {loading ? <Loader2 size={18} className="animate-spin" /> : <>Login <ChevronRight size={16} /></>}
@@ -982,9 +1010,9 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
           </div>
         )}
 
-        <a href="/external-registration" className="mt-5 flex min-h-11 items-center justify-center gap-2 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-[10px] font-black text-blue-700 transition hover:bg-blue-100">
+        {mode !== 'RECOVER' && <a href="/external-registration" className="mt-5 flex min-h-11 items-center justify-center gap-2 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-[10px] font-black text-blue-700 transition hover:bg-blue-100">
                         <Globe2 size={14} /> ลงทะเบียนใช้งาน Contractor Online / Supplier E-Pass
-        </a>
+        </a>}
 
         {/* ✅ ส่วน Help & Resources ที่ดึงข้อมูลจากการตั้งค่าแอดมิน */}
         {(manualUrl || supportUrl) && (

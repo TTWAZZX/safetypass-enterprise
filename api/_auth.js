@@ -28,6 +28,20 @@ export function getAuthPinPepper() {
   return pepper;
 }
 
+export async function serviceRpc(config, name, body) {
+  const response = await fetch(`${config.url}/rest/v1/rpc/${name}`, {
+    method: 'POST',
+    headers: {
+      apikey: config.serviceKey,
+      Authorization: `Bearer ${config.serviceKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(`RPC ${name} failed`);
+  return response.json().catch(() => null);
+}
+
 export function isPinV2Enforced() {
   return process.env.AUTH_PIN_V2_ENFORCEMENT === 'true';
 }

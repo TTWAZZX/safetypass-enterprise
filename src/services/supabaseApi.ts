@@ -16,6 +16,7 @@ import {
 export interface AuthLoginResult {
   user: User;
   requiresPinUpgrade: boolean;
+  deviceRegistered?: boolean;
 }
 
 interface RegistrationProof {
@@ -138,7 +139,34 @@ export const api = {
       1. AUTH & REGISTRATION (HYBRID SECURITY MODE 🔒)
   ===================================================== */
 
-  login: async (nationalId: string, pin?: string): Promise<AuthLoginResult> => {
+  resetForgottenPin: async (nationalId: string, email: string): Promise<{ expiresAt: string; emailSent: boolean }> => {
+    const response = await fetch('/api/set-auth-pin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'forgot-pin', nationalId, email: email.trim() }),
+    });
+    if (response.status === 400) throw new Error('กรุณาตรวจสอบเลขบัตรประชาชนและอีเมลอีกครั้ง');
+    if (response.status === 403) throw new Error('ยืนยันบัญชีบนเครื่องนี้ไม่ได้ กรุณาตรวจสอบเลขบัตรและใช้เบราว์เซอร์ที่เคยเลือกให้จำเครื่องไว้ หรือติดต่อเจ้าหน้าที่ Safety');
+    if (response.status === 429) throw new Error('กรุณารอสักครู่แล้วลองอีกครั้ง');
+    const result = await response.json().catch(() => null);
+    if (!response.ok || result?.ok !== true || !Number.isFinite(Date.parse(result.expiresAt))) {
+      throw new Error('ยังยืนยันผลรีเซตไม่ได้ กรุณารอ 30 วินาทีแล้วลองเข้าสู่ระบบด้วยเลขท้ายบัตร 6 หลัก หรือติดต่อเจ้าหน้าที่ Safety');
+    }
+    return result;
+  },
+
+  revokePinDevice: async (): Promise<void> => {
+    const { data: { session } } = await supabase.auth.getSession();
+    if (!session) throw new Error('กรุณาเข้าสู่ระบบอีกครั้ง');
+    const response = await fetch('/api/set-auth-pin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
+      body: JSON.stringify({ action: 'revoke-pin-device' }),
+    });
+    if (!response.ok || (await response.json())?.ok !== true) throw new Error('ปิดการกู้ PIN ไม่สำเร็จ');
+  },
+
+  login: async (nationalId: string, pin?: string, rememberForPinRecovery = false): Promise<AuthLoginResult> => {
 
     // 🔥 1. PRE-CHECK: ด่านตรวจก่อนเข้า Auth
     // วิ่งไปเช็คในตาราง users ก่อนว่า แอดมินสร้างชื่อคนนี้รอไว้หรือยัง?
@@ -159,7 +187,7 @@ export const api = {
     const response = await fetch('/api/auth-login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ nationalId, pin }),
+      body: JSON.stringify({ nationalId, pin, ...(rememberForPinRecovery && { rememberForPinRecovery }) }),
     });
     const loginResult = await response.json().catch(() => null);
     let authError: Error | null = response.ok ? null : new Error(loginResult?.message || 'Invalid login credentials');
@@ -233,6 +261,9 @@ export const api = {
       if (/temporarily locked/i.test(authError.message)) {
         throw new Error('บัญชีถูกล็อกชั่วคราวจากการกรอก PIN ผิดหลายครั้ง กรุณารอ 15 นาทีแล้วลองใหม่');
       }
+      if (/Use the browser that reset this PIN/i.test(authError.message)) {
+        throw new Error('กรุณาใช้เบราว์เซอร์เดิมบนเครื่องที่รีเซต PIN หรือติดต่อเจ้าหน้าที่ Safety');
+      }
       if (/temporary PIN has expired/i.test(authError.message)) {
         throw new Error('PIN ชั่วคราวหมดอายุแล้ว กรุณาติดต่อแอดมินเพื่อรีเซตอีกครั้ง');
       }
@@ -273,6 +304,7 @@ export const api = {
         vendor_id: userData.vendor_id,
       } as unknown as User,
       requiresPinUpgrade,
+      deviceRegistered: loginResult?.deviceRegistered === true,
     }
   },
 

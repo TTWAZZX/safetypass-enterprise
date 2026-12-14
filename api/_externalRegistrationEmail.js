@@ -9,7 +9,7 @@ export const MAIN_SYSTEM_LOGIN_URL = (
   || 'https://safetypass-enterprise.vercel.app/'
 ).replace(/\/$/, '');
 
-const escapeHtml = (value) => String(value ?? '')
+export const escapeHtml = (value) => String(value ?? '')
   .replaceAll('&', '&amp;')
   .replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;')

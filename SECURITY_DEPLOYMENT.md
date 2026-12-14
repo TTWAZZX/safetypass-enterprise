@@ -1,5 +1,27 @@
 # Security deployment checklist
 
+## Self-service PIN recovery
+
+Apply `20261214120000_device_pin_recovery.sql` before deploying the updated
+login and PIN endpoints. Serve them on the same HTTPS origin as the app.
+Set `MAIN_SYSTEM_LOGIN_URL` to that origin and configure the existing Gmail
+sender with `GMAIL_APP_PASSWORD` or `EMAIL_APP_PASSWORD`. Keep
+`AUTH_PIN_PEPPER` consistent across functions.
+
+- Test with a regular user who opts in during a permanent six-digit PIN
+  login on a private browser. Sign out and request recovery in that browser.
+  The secure, HTTP-only cookie survives logout for up to 180 days. The
+  latest enrollment replaces the previous device and works for one reset.
+- Confirm the request fails in another browser, after revocation from the
+  user panel, or with a different national ID. Users without a remembered
+  device or email can still ask an administrator for a reset.
+- Verify the notice shows the actual Bangkok deadline and the browser
+  requirement. The supplied address is only a notification destination.
+  If SMTP fails, a completed reset remains valid. Use the same browser
+  within 30 minutes to set a new PIN and opt in again at the next login.
+- Run `npm run test:db:staging-bootstrap` on a disposable local database
+  for the migration, device recovery, and administrator regression tests.
+
 ## Administrator, account activation, exams and pass links
 
 Run `npm run test:db:staging-bootstrap` against disposable local PostgreSQL
