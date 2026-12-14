@@ -17,6 +17,12 @@ insert into public.users(
   encode(extensions.digest('1999999999702', 'sha256'), 'hex')
 );
 
+update public.users
+set induction_verification_token = 'a1800000-0000-4000-8000-000000000020',
+    induction_expiry = now() + interval '1 year',
+    line_user_id = 'U00000000000000000000000000000001'
+where id = 'a1800000-0000-4000-8000-000000000002';
+
 insert into auth.users(
   instance_id, id, aud, role, email, encrypted_password, email_confirmed_at,
   raw_app_meta_data, raw_user_meta_data, created_at, updated_at
@@ -82,7 +88,12 @@ begin
   if not exists (
     select 1 from public.users u join auth.users au on au.id = u.id
     where u.id = canonical_id and u.name = 'Auth Relink Target'
+      and u.line_user_id = 'U00000000000000000000000000000001'
   ) then raise exception 'Profile was not relinked to the Auth UUID'; end if;
+  if not exists (
+    select 1 from public.verify_induction_pass_token('a1800000-0000-4000-8000-000000000020')
+    where name = 'Auth Relink Target' and is_active
+  ) then raise exception 'Original public induction token no longer verifies'; end if;
   if exists (
     select 1 from public.exam_history where user_id = source_id
     union all select 1 from public.exam_logs where user_id = source_id

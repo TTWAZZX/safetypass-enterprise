@@ -5,10 +5,13 @@ import { handleAdminResetUserPin } from './_adminPinReset.js';
 import { handleAdminIdentityAction } from './_adminIdentity.js';
 import { createSecurePinPassword, getPermanentPinError } from './_pin.js';
 import { handleLinkLineIdentity } from './_lineIdentity.js';
+import { handleForgotPin, handleRevokePinDevice } from './_pinRecovery.js';
 
 export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   if (req.method !== 'POST') return res.status(405).json({ message: 'Method Not Allowed' });
+  if (req.body?.action === 'forgot-pin') return handleForgotPin(req, res);
+  if (req.body?.action === 'revoke-pin-device') return handleRevokePinDevice(req, res);
   if (req.body?.action === 'link-line-identity') return handleLinkLineIdentity(req, res);
   if (req.body?.action === 'admin-reset-user-pin') return handleAdminResetUserPin(req, res);
   if (String(req.body?.action || '').startsWith('admin-identity-')

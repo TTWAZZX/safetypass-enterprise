@@ -1,25 +1,13 @@
 import {
   cleanText, getAuthPinPepper, getSupabaseConfig, getSupabaseServiceConfig, isPinV2Enforced,
-  isRateLimited,
+  isRateLimited, serviceRpc as rpc,
 } from './_auth.js';
 import { createSecurePinPassword } from './_pin.js';
+import {
+  deviceHash, devicePassword, finishDeviceReset, readRecoveryDevice, setRecoveryDevice,
+} from './_pinDevice.js';
 
 const safeJson = async (response) => response.json().catch(() => null);
-
-const rpc = async (config, name, body) => {
-  const response = await fetch(`${config.url}/rest/v1/rpc/${name}`, {
-    method: 'POST',
-    headers: {
-      apikey: config.serviceKey,
-      Authorization: `Bearer ${config.serviceKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(body),
-  });
-  const data = await safeJson(response);
-  if (!response.ok) throw new Error(`RPC ${name} failed`);
-  return data;
-};
 
 const signIn = async (config, email, password) => {
   const response = await fetch(`${config.url}/auth/v1/token?grant_type=password`, {
@@ -129,9 +117,14 @@ export default async function handler(req, res) {
       return res.status(401).json({ message: 'Invalid credentials' });
     }
 
+    const deviceReset = isTemporaryResetPin && context.device_pin_reset === true;
+    const device = deviceReset ? readRecoveryDevice(req) : null;
+    if (deviceReset && !device) {
+      return res.status(401).json({ message: 'Use the browser that reset this PIN' });
+    }
     const email = `${nationalId}@safetypass.com`;
     const passwords = isSecurePin
-      ? [createSecurePinPassword(nationalId, pin, pinPepper)]
+      ? [device ? devicePassword(nationalId, device, pinPepper) : createSecurePinPassword(nationalId, pin, pinPepper)]
       : [`SafetyPass-${nationalId}-${pin}`, nationalId];
     let login = null;
     for (const password of passwords) {
@@ -167,9 +160,9 @@ export default async function handler(req, res) {
     }
 
     if (pendingResetRecovery) {
-      const recoveredReset = await rpc(serviceConfig, 'service_recover_prepared_pin_reset', {
-        user_id_param: context.user_id,
-      });
+      const recoveredReset = device
+        ? await finishDeviceReset(serviceConfig, context.user_id, deviceHash(nationalId, device, pinPepper))
+        : await rpc(serviceConfig, 'service_recover_prepared_pin_reset', { user_id_param: context.user_id });
       if (recoveredReset?.reset_state !== 'ACTIVE') {
         return res.status(503).json({ message: 'PIN reset activation could not be recovered' });
       }
@@ -194,7 +187,18 @@ export default async function handler(req, res) {
       requiresProfileRepair = false;
     }
 
+    const remember = req.body.rememberForPinRecovery === true;
+    let deviceRegistered = false;
+    if (remember && authenticatedUserId && authenticatedUserId === profileUserId
+        && resetState === 'NONE' && isSecurePin && pin !== nationalId.slice(-6)
+        && !context.pin_setup_required && req.headers['sec-fetch-site'] !== 'cross-site') {
+      // Optional enrollment failures must not prevent a verified login.
+      deviceRegistered = await setRecoveryDevice(
+        serviceConfig, res, authenticatedUserId, nationalId, pinPepper, true,
+      ).catch(() => false);
+    }
     return res.status(200).json({
+      ...(remember ? { deviceRegistered } : {}),
       accessToken: login.access_token,
       refreshToken: login.refresh_token,
       requiresPinUpgrade: isTemporaryResetPin || context.pin_setup_required === true
