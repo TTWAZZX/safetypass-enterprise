@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
 import QRCode from 'react-qr-code';
+import RefreshButton from './RefreshButton';
 import { User, WorkPermitSession, SupplierOutsourceStatus } from '../types';
 import { 
   Download, 
@@ -16,6 +17,8 @@ import {
 interface DigitalCardProps {
   user: User;
   onBack: () => void;
+  onRefresh: () => void;
+  refreshing: boolean;
   type?: 'INDUCTION' | 'WORK_PERMIT' | 'SUPPLIER_OUTSOURCE';
   permit?: WorkPermitSession | null;
   supplierStatus?: SupplierOutsourceStatus | null;
@@ -24,6 +27,8 @@ interface DigitalCardProps {
 const DigitalCard: React.FC<DigitalCardProps> = ({ 
   user, 
   onBack, 
+  onRefresh,
+  refreshing,
   type = 'INDUCTION', 
   permit,
   supplierStatus,
@@ -111,9 +116,10 @@ const DigitalCard: React.FC<DigitalCardProps> = ({
             <ArrowLeft size={16}/>
             <span className="text-[10px] font-black uppercase tracking-widest">Back</span>
         </button>
-        <div className={`px-3 py-1 rounded-lg border text-[9px] font-black uppercase tracking-tighter ${isPermit ? 'bg-purple-50 text-purple-600 border-purple-100' : 'bg-emerald-50 text-emerald-600 border-emerald-100'}`}>
+        <div className={`hidden sm:block px-3 py-1 rounded-lg border text-[9px] font-black uppercase tracking-tighter ${isPermit ? 'bg-purple-50 text-purple-600 border-purple-100' : 'bg-emerald-50 text-emerald-600 border-emerald-100'}`}>
           Digital Identity
         </div>
+        <RefreshButton label="รีเฟรชข้อมูลบัตร" onRefresh={onRefresh} busy={refreshing} disabled={downloading || !!previewImage} />
       </div>
 
       <div className="text-center mb-6">
@@ -218,7 +224,7 @@ const DigitalCard: React.FC<DigitalCardProps> = ({
       <div className="mt-8 flex flex-col gap-3 w-full max-w-[310px]">
         <button 
           onClick={handleDownload}
-          disabled={downloading}
+          disabled={downloading || refreshing}
           className={`w-full py-3.5 text-white font-black rounded-2xl shadow-xl transition-all flex items-center justify-center gap-2 active:scale-95 disabled:opacity-70 ${isPermit ? 'bg-indigo-600 hover:bg-indigo-700 shadow-indigo-200' : 'bg-[#2563eb] hover:bg-blue-700 shadow-blue-200'}`}
         >
           {downloading ? <Loader2 className="animate-spin" size={18}/> : <Download size={18} />}

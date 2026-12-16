@@ -65,24 +65,22 @@ const RegistrationInvitationForm = () => {
   );
 };
 
-const AdminPanel: React.FC = () => {
-  const [stats, setStats] = useState<any>(null);
+const AdminPanel: React.FC<{ onUserNameSaved: (id: string, name: string) => void }> = ({ onUserNameSaved }) => {
+  const [pendingVendors, setPendingVendors] = useState(0);
+  const badgeRequest = React.useRef(0);
   const [loading, setLoading] = useState(true);
   const [activePage, setActivePage] = useState<'DASHBOARD' | 'QUESTIONS' | 'VENDORS' | 'SUPPLIER_OUTSOURCE' | 'EXTERNAL_REGISTRATION' | 'AUDIT' | 'SETTINGS'>('DASHBOARD');
   
   // ✅ สร้าง State เพื่อเก็บคำค้นหาที่อาจส่งมาจาก LINE
   const [searchQuery, setSearchQuery] = useState<string | null>(null);
 
-  // ดึงข้อมูลแค่ Stats เบื้องต้น
-  const fetchData = async () => {
+  const refreshVendorBadge = async () => {
+    const request = ++badgeRequest.current;
     try {
-      setLoading(true);
-      const dashboardStats = await api.getDashboardStats();
-      setStats(dashboardStats);
+      const count = await api.getPendingVendorCount();
+      if (request === badgeRequest.current) setPendingVendors(count);
     } catch (err) {
-      console.error('Admin Panel Fetch Error:', err);
-    } finally {
-      setLoading(false);
+      console.error('Pending vendor count unavailable:', err);
     }
   };
 
@@ -100,7 +98,7 @@ const AdminPanel: React.FC = () => {
       window.history.replaceState({}, '', '/admin');
     }
 
-    fetchData();
+    void refreshVendorBadge().finally(() => setLoading(false));
   }, []); // Run only once on mount
 
   useEffect(() => {
@@ -125,7 +123,7 @@ const AdminPanel: React.FC = () => {
         <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
           <SidebarButton icon={<LayoutGrid size={18} />} label="Overview" active={activePage === 'DASHBOARD'} onClick={() => setActivePage('DASHBOARD')} />
           <SidebarButton icon={<ClipboardList size={18} />} label="Questions" active={activePage === 'QUESTIONS'} onClick={() => setActivePage('QUESTIONS')} />
-          <SidebarButton icon={<Building2 size={18} />} label="Vendors & Users" badge={stats?.pendingVendors} active={activePage === 'VENDORS'} onClick={() => setActivePage('VENDORS')} />
+          <SidebarButton icon={<Building2 size={18} />} label="Vendors & Users" badge={pendingVendors} active={activePage === 'VENDORS'} onClick={() => setActivePage('VENDORS')} />
           <SidebarButton icon={<ShieldCheck size={18} />} label="Supplier & Outsource" active={activePage === 'SUPPLIER_OUTSOURCE'} onClick={() => setActivePage('SUPPLIER_OUTSOURCE')} />
           <SidebarButton icon={<ClipboardList size={18} />} label="External Requests" active={activePage === 'EXTERNAL_REGISTRATION'} onClick={() => setActivePage('EXTERNAL_REGISTRATION')} />
           <SidebarButton icon={<History size={18} />} label="ประวัติระบบ (Audit Log)" active={activePage === 'AUDIT'} onClick={() => setActivePage('AUDIT')} />
@@ -137,7 +135,7 @@ const AdminPanel: React.FC = () => {
       <nav className="md:hidden fixed bottom-0 left-0 right-0 bg-white border-t border-slate-200 px-1 py-2 pb-safe z-[100] flex justify-around items-center shadow-[0_-10px_25px_rgba(0,0,0,0.05)]">
         <MobileTab icon={<LayoutGrid size={20} />} label="Home" active={activePage === 'DASHBOARD'} onClick={() => setActivePage('DASHBOARD')} />
         <MobileTab icon={<ClipboardList size={20} />} label="Exam" active={activePage === 'QUESTIONS'} onClick={() => setActivePage('QUESTIONS')} />
-        <MobileTab icon={<Building2 size={20} />} label="Users" badge={stats?.pendingVendors} active={activePage === 'VENDORS'} onClick={() => setActivePage('VENDORS')} />
+        <MobileTab icon={<Building2 size={20} />} label="Users" badge={pendingVendors} active={activePage === 'VENDORS'} onClick={() => setActivePage('VENDORS')} />
         <MobileTab icon={<ShieldCheck size={20} />} label="S&O" active={activePage === 'SUPPLIER_OUTSOURCE'} onClick={() => setActivePage('SUPPLIER_OUTSOURCE')} />
         <MobileTab icon={<ClipboardList size={20} />} label="External" active={activePage === 'EXTERNAL_REGISTRATION'} onClick={() => setActivePage('EXTERNAL_REGISTRATION')} />
         <MobileTab icon={<History size={20} />} label="ประวัติระบบ" active={activePage === 'AUDIT'} onClick={() => setActivePage('AUDIT')} />
@@ -165,14 +163,15 @@ const AdminPanel: React.FC = () => {
         {/* ✅ ส่ง searchQuery ต่อไปยัง Component ย่อย */}
         <Suspense fallback={<AsyncState variant="loading" title="กำลังเปิดส่วนจัดการ" description="กำลังโหลดเฉพาะเครื่องมือที่เลือก" />}>
           <div className="animate-in fade-in duration-500 w-full h-full">
-              {activePage === 'DASHBOARD' && <AdminDashboard onNavigateToUsers={() => setActivePage('VENDORS')} onNavigateToSupplier={() => setActivePage('SUPPLIER_OUTSOURCE')} />}
+              {activePage === 'DASHBOARD' && <AdminDashboard onRefreshBadge={refreshVendorBadge} onNavigateToUsers={() => setActivePage('VENDORS')} onNavigateToSupplier={() => setActivePage('SUPPLIER_OUTSOURCE')} />}
               {activePage === 'QUESTIONS' && <QuestionManager />}
               {activePage === 'VENDORS' && <>
                 <RegistrationInvitationForm />
-                <VendorManager initialSearch={searchQuery} historyPanel={<AdminAuditHistory initialCategory="DIRECTORY" />} />
+                <VendorManager initialSearch={searchQuery} onRefreshBadge={refreshVendorBadge} onUserNameSaved={onUserNameSaved}
+                  historyPanel={<AdminAuditHistory initialCategory="DIRECTORY" />} />
               </>}
               {activePage === 'SUPPLIER_OUTSOURCE' && <SupplierOutsourceManager />}
-              {activePage === 'EXTERNAL_REGISTRATION' && <ExternalRegistrationAdmin />}
+              {activePage === 'EXTERNAL_REGISTRATION' && <ExternalRegistrationAdmin onRefreshBadge={refreshVendorBadge} />}
               {activePage === 'AUDIT' && <AdminAuditHistory />}
               {activePage === 'SETTINGS' && <SettingsManager />}
           </div>

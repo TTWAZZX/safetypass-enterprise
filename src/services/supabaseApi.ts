@@ -715,8 +715,9 @@ export const api = {
     };
   },
 
-  getPublicFeatureFlags: async () => {
+  getPublicFeatureFlags: async ({ throwOnError = false } = {}) => {
     const { data, error } = await supabase.rpc('get_public_feature_flags');
+    if (error && throwOnError) throw error;
     if (error) return { supplierOutsourceEnabled: false };
     return { supplierOutsourceEnabled: Boolean(data?.[0]?.supplier_outsource_enabled) };
   },
@@ -1080,6 +1081,12 @@ export const api = {
       6. ADMIN DASHBOARD & STATS (DATA EXPORT FIXED ✅)
   ===================================================== */
 
+  getPendingVendorCount: async () => {
+    const { count, error } = await supabase.from('vendors').select('id', { count: 'exact', head: true }).eq('status', 'PENDING');
+    if (error) throw error;
+    return count ?? 0;
+  },
+
   getDashboardStats: async () => {
     const { count: users } = await supabase.from('users').select('*', { count: 'exact', head: true });
     const { count: vendors } = await supabase.from('vendors').select('*', { count: 'exact', head: true }).eq('status', 'PENDING');
@@ -1251,8 +1258,8 @@ export const api = {
     }
   },
 
-  getActiveWorkPermit: async (userId: string): Promise<WorkPermitSession | null> => {
-    const { data } = await supabase
+  getActiveWorkPermit: async (userId: string, { throwOnError = false } = {}): Promise<WorkPermitSession | null> => {
+    const { data, error } = await supabase
       .from('work_permits')
       .select('*')
       .eq('user_id', userId)
@@ -1261,6 +1268,7 @@ export const api = {
       .order('created_at', { ascending: false }) 
       .limit(1)
       .maybeSingle()
+    if (error && throwOnError) throw error;
     return data || null
   }
 }

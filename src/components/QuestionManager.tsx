@@ -7,11 +7,12 @@ import { readFirstWorksheetRows } from '../services/excelImport';
 import { 
   Plus, Save, Trash2, BookOpen, Ticket, Loader2, 
   Edit3, Upload, Download, X, Search, Image as ImageIcon,
-  ChevronLeft, ChevronRight, RefreshCw, AlertCircle, CheckCircle2,
+  ChevronLeft, ChevronRight, AlertCircle, CheckCircle2,
   ListFilter, Hash, HelpCircle, ArrowRightLeft, ChevronDown, Copy, SlidersHorizontal,
   History, RotateCcw
 } from 'lucide-react';
 import AsyncState from './AsyncState';
+import RefreshButton from './RefreshButton';
 import { useDialogFocus } from '../hooks/useDialogFocus';
 import { useToastContext } from './ToastProvider';
 
@@ -149,6 +150,7 @@ const QuestionManager: React.FC = () => {
   const itemsPerPage = 5;
 
   const [examType, setExamType] = useState<ExamType>(ExamType.INDUCTION);
+  const currentExamType = useRef(examType);
   const [pattern, setPattern] = useState<QuestionPattern>(QuestionPattern.MULTIPLE_CHOICE);
   const [th, setTh] = useState('');
   const [en, setEn] = useState('');
@@ -167,6 +169,8 @@ const QuestionManager: React.FC = () => {
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [uploadingImage, setUploadingImage] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingIsActive, setEditingIsActive] = useState(true);
   const [isEditorDirty, setIsEditorDirty] = useState(false);
@@ -178,6 +182,8 @@ const QuestionManager: React.FC = () => {
   const [revisionQuestion, setRevisionQuestion] = useState<any | null>(null);
   const [questionRevisions, setQuestionRevisions] = useState<QuestionRevision[]>([]);
   const [revisionLoading, setRevisionLoading] = useState(false);
+  const revisionRequest = useRef(0);
+  const questionRequest = useRef(0);
   const [revisionError, setRevisionError] = useState('');
   const [restoringRevisionId, setRestoringRevisionId] = useState<string | null>(null);
 
@@ -218,6 +224,7 @@ const QuestionManager: React.FC = () => {
   }, [editingId, revisionQuestion]);
 
   const fetchQuestions = async (options: { showLoading?: boolean; resetPage?: boolean } = {}) => {
+    const request = ++questionRequest.current;
     const { showLoading = true, resetPage = true } = options;
     if (showLoading) setLoading(true);
     setLoadError('');
@@ -225,9 +232,10 @@ const QuestionManager: React.FC = () => {
       const { data, error } = await supabase
         .from('questions')
         .select('*')
-        .eq('type', examType) 
+        .eq('type', currentExamType.current)
         .order('created_at', { ascending: false });
 
+      if (request !== questionRequest.current) return;
       if (error) throw error;
 
       // Sanitize Data
@@ -238,16 +246,20 @@ const QuestionManager: React.FC = () => {
 
       setQuestions(sanitized);
       if (resetPage) setCurrentPage(1);
+      return sanitized;
     } catch (err: any) {
+      if (request !== questionRequest.current) return;
       console.error("Fetch Error:", err);
       setLoadError(err?.message || 'ไม่สามารถโหลดคลังข้อสอบได้');
     } finally {
-      if (showLoading) setLoading(false);
+      if (request === questionRequest.current) setLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchQuestions();
+    currentExamType.current = examType;
+    void fetchQuestions();
+    return () => { questionRequest.current += 1; };
   }, [examType]);
 
   useEffect(() => {
@@ -332,6 +344,7 @@ const QuestionManager: React.FC = () => {
   };
 
   const requestCloseEditor = () => {
+    if (isSaving) return;
     if (isEditorDirty && !window.confirm('มีข้อมูลที่แก้ไขแต่ยังไม่ได้บันทึก ต้องการปิดหน้าต่างนี้หรือไม่?')) return;
     handleCancelEdit();
   };
@@ -392,15 +405,21 @@ const QuestionManager: React.FC = () => {
   };
 
   const loadQuestionRevisions = async (questionId: string) => {
+    const request = ++revisionRequest.current;
     setRevisionLoading(true);
     setRevisionError('');
     try {
       const revisions = await api.getQuestionRevisions(questionId);
+      if (request !== revisionRequest.current) return;
       setQuestionRevisions(revisions);
+      const latest = revisions.find(revision => revision.is_current);
+      if (latest) setRevisionQuestion((current: Question | null) =>
+        current?.id === questionId ? { ...current, ...latest.snapshot, id: questionId } : current);
     } catch (error: any) {
+      if (request !== revisionRequest.current) return;
       setRevisionError(error?.message || 'ไม่สามารถโหลดประวัติคำถามได้');
     } finally {
-      setRevisionLoading(false);
+      if (request === revisionRequest.current) setRevisionLoading(false);
     }
   };
 
@@ -412,6 +431,7 @@ const QuestionManager: React.FC = () => {
 
   const closeRevisionHistory = () => {
     if (restoringRevisionId) return;
+    revisionRequest.current += 1;
     setRevisionQuestion(null);
     setQuestionRevisions([]);
     setRevisionError('');
@@ -484,12 +504,12 @@ const QuestionManager: React.FC = () => {
       const savedId = editingId
         ? await api.updateQuestion(editingId, payload)
         : await api.createQuestion(payload);
-      if (!wasEditing) setCurrentPage(1);
-      await fetchQuestions({ showLoading: false, resetPage: !wasEditing });
+      const latest = await fetchQuestions({ showLoading: false, resetPage: !wasEditing });
       markQuestionSaved(savedId);
-      if (nextQuestion) {
-        openQuestionInEditor(nextQuestion);
-        showToast(`บันทึก ${getQuestionCode(savedId)} แล้ว กำลังเปิด ${getQuestionCode(nextQuestion.id)}`, 'success');
+      const next = nextQuestion && latest?.find(question => question.id === nextQuestion.id);
+      if (next) {
+        openQuestionInEditor(next);
+        showToast(`บันทึก ${getQuestionCode(savedId)} แล้ว กำลังเปิด ${getQuestionCode(next.id)}`, 'success');
       } else {
         handleCancelEdit();
         showToast(`บันทึกคำถาม ${getQuestionCode(savedId)} สำเร็จ`, 'success');
@@ -519,11 +539,10 @@ const QuestionManager: React.FC = () => {
     setDuplicatingId(question.id);
     try {
       const duplicateId = await api.createQuestion(duplicatePayload);
-      const duplicateQuestion = { ...question, ...duplicatePayload, id: duplicateId, is_active: false };
-      await fetchQuestions({ showLoading: false, resetPage: true });
-      setCurrentPage(1);
+      const latest = await fetchQuestions({ showLoading: false, resetPage: true });
+      const duplicateQuestion = latest?.find(item => item.id === duplicateId);
       markQuestionSaved(duplicateId);
-      handleEdit(duplicateQuestion);
+      if (duplicateQuestion) handleEdit(duplicateQuestion);
       showToast(`สร้างสำเนา ${getQuestionCode(duplicateId)} แล้ว และปิดใช้งานไว้เพื่อรอตรวจสอบ`, 'success');
     } catch (error: any) {
       showToast(`สร้างสำเนาไม่สำเร็จ: ${error.message}`, 'error');
@@ -533,9 +552,18 @@ const QuestionManager: React.FC = () => {
   };
 
   const handleDelete = async (id: string) => {
-    if(!window.confirm("ต้องการลบข้อสอบนี้ใช่หรือไม่?")) return;
-    await api.deleteQuestion(id);
-    fetchQuestions();
+    if (deletingId || !window.confirm("ต้องการลบข้อสอบนี้ใช่หรือไม่?")) return;
+    setDeletingId(id);
+    try {
+      await api.deleteQuestion(id);
+      setLastSavedQuestion(previous => previous?.id === id ? null : previous);
+      await fetchQuestions({ resetPage: false });
+      showToast(`ลบคำถาม ${getQuestionCode(id)} แล้ว`, 'success');
+    } catch {
+      showToast('ลบคำถามไม่สำเร็จ กรุณาตรวจสอบรายการอีกครั้ง', 'error');
+    } finally {
+      setDeletingId(null);
+    }
   };
 
   const handleToggleActive = async (question: any) => {
@@ -558,10 +586,11 @@ const QuestionManager: React.FC = () => {
   const handleQuestionImport = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (!file) return;
+    if (!file || importing) return;
+    setImporting(true);
+    let imported = 0;
     try {
       const rows = await readFirstWorksheetRows(file);
-      let imported = 0;
       for (const row of rows) {
         const value = (names: string[]) => {
           const key = Object.keys(row).find((item) => names.includes(item.trim().toLowerCase()));
@@ -594,16 +623,24 @@ const QuestionManager: React.FC = () => {
         });
         imported++;
       }
-      alert(`นำเข้าข้อสอบสำเร็จ ${imported} ข้อ`);
-      fetchQuestions();
+      showToast(`นำเข้าข้อสอบสำเร็จ ${imported} ข้อ`, 'success');
     } catch (error: any) {
-      alert('นำเข้าไม่สำเร็จ: ' + error.message);
+      showToast(imported
+        ? `บันทึกแล้ว ${imported} ข้อ แต่การนำเข้าหยุดกลางทาง กรุณาตรวจสอบรายการก่อนนำเข้าอีกครั้ง`
+        : 'นำเข้าไม่สำเร็จ: ' + error.message, 'error');
+    } finally {
+      // Each row is committed separately. Read the list once, even on a partial import.
+      if (imported) await fetchQuestions({ resetPage: false });
+      setImporting(false);
     }
   };
 
   // ================= [ RENDER ] =================
   const filteredQuestions = getNavigableQuestions();
-  const totalPages = Math.ceil(filteredQuestions.length / itemsPerPage);
+  const totalPages = Math.max(1, Math.ceil(filteredQuestions.length / itemsPerPage));
+  useEffect(() => {
+    if (!loading && currentPage > totalPages) setCurrentPage(totalPages);
+  }, [loading, currentPage, totalPages]);
   const currentQuestions = filteredQuestions.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
   const editingQuestionIndex = filteredQuestions.findIndex((question) => question.id === editingId);
   const hasPreviousQuestion = editingQuestionIndex > 0;
@@ -771,7 +808,7 @@ const QuestionManager: React.FC = () => {
             className="flex h-[calc(100dvh-1rem)] w-full max-w-4xl flex-col overflow-hidden rounded-[1.5rem] border border-slate-200 bg-white shadow-2xl focus:outline-none sm:h-auto sm:max-h-[calc(100dvh-2rem)] sm:rounded-[2rem]"
             onMouseDown={(event) => event.stopPropagation()}
           >
-            <div className="flex items-start justify-between gap-4 border-b border-slate-200 px-5 py-5 sm:px-7">
+            <div className="flex items-start justify-between gap-2 border-b border-slate-200 px-5 py-5 sm:px-7">
               <div className="min-w-0">
                 <div className="mb-2 flex flex-wrap items-center gap-2">
                   <span className="inline-flex items-center gap-1 rounded-full bg-blue-50 px-2.5 py-1 text-[9px] font-black text-blue-800">
@@ -784,6 +821,8 @@ const QuestionManager: React.FC = () => {
                 <h3 id="question-history-title" className="text-lg font-black text-slate-950 sm:text-xl">ประวัติและการกู้คืนคำถาม</h3>
                 <p className="mt-1 line-clamp-2 text-xs font-bold leading-relaxed text-slate-600">{revisionQuestion.content_th}</p>
               </div>
+              <RefreshButton label="รีเฟรชประวัติคำถาม" iconOnly busy={revisionLoading} disabled={!!restoringRevisionId}
+                onRefresh={() => loadQuestionRevisions(revisionQuestion.id)} />
               <button
                 type="button"
                 onClick={closeRevisionHistory}
@@ -880,8 +919,9 @@ const QuestionManager: React.FC = () => {
                   {activeAdvancedFilterCount > 0 && <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-blue-700 px-1 text-[8px] text-white">{activeAdvancedFilterCount}</span>}
                 </button>
                 <input ref={fileInputRef} type="file" accept=".xlsx" className="hidden" onChange={handleQuestionImport} />
-                <button onClick={() => fileInputRef.current?.click()} className="flex min-h-11 items-center gap-2 rounded-xl border border-emerald-100 bg-emerald-50 px-3 py-2.5 text-[9px] font-black uppercase tracking-widest text-emerald-700"><Upload size={16}/> Import</button>
-                <button onClick={() => fetchQuestions()} aria-label="รีเฟรชคลังข้อสอบ" className="min-h-11 min-w-11 p-2.5 bg-slate-50 text-slate-400 rounded-xl hover:text-blue-600 transition-all border border-slate-100 shadow-sm"><RefreshCw size={18}/></button>
+                <button onClick={() => fileInputRef.current?.click()} disabled={importing} className="flex min-h-11 items-center gap-2 rounded-xl border border-emerald-100 bg-emerald-50 px-3 py-2.5 text-[9px] font-black uppercase tracking-widest text-emerald-700">{importing ? <Loader2 className="animate-spin" size={16}/> : <Upload size={16}/>} Import</button>
+                <RefreshButton label="รีเฟรชคลังข้อสอบ" busy={loading} disabled={isSaving || importing || !!deletingId || !!publishingId || !!duplicatingId}
+                  onRefresh={() => fetchQuestions({ resetPage: false })} />
             </div>
         </div>
 
@@ -1005,7 +1045,7 @@ const QuestionManager: React.FC = () => {
                                       {duplicatingId === q.id ? <Loader2 size={16} className="animate-spin"/> : <Copy size={16}/>}
                                     </button>
                                     <button onClick={() => handleEdit(q)} aria-label={`แก้ไขคำถาม ${questionCode}`} className="min-h-11 min-w-11 p-3 text-slate-600 hover:text-blue-700 transition-colors active:scale-90"><Edit3 size={16}/></button>
-                                    <button onClick={() => handleDelete(q.id)} aria-label={`ลบคำถาม ${questionCode}`} className="min-h-11 min-w-11 p-3 text-slate-600 hover:text-red-700 transition-colors active:scale-90"><Trash2 size={16}/></button>
+                                    <button onClick={() => handleDelete(q.id)} disabled={!!deletingId} aria-label={`ลบคำถาม ${questionCode}`} className="min-h-11 min-w-11 p-3 text-slate-600 hover:text-red-700 transition-colors active:scale-90 disabled:opacity-50">{deletingId === q.id ? <Loader2 size={16} className="animate-spin"/> : <Trash2 size={16}/>}</button>
                                 </div>
                             </div>
                             <h4 className="font-black text-slate-800 text-sm leading-relaxed">{q.content_th}</h4>

@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useState, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { supabase } from '../services/supabaseClient';
 import { api } from '../services/supabaseApi';
@@ -21,6 +21,7 @@ import {
   ShieldAlert, ChevronLeft, ChevronRight, KeyRound
 } from 'lucide-react';
 import AsyncState from './AsyncState';
+import RefreshButton from './RefreshButton';
 import VendorSelect from './VendorSelect';
 import { useDialogFocus } from '../hooks/useDialogFocus';
 import { buildDirectoryFilterSummary } from '../services/directoryFilterSummary';
@@ -104,7 +105,12 @@ const emptyUserEditForm = (): UserEditForm => ({
   reason: '',
 });
 
-const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: React.ReactElement }> = ({ initialSearch, historyPanel }) => {
+const VendorManager: React.FC<{
+  initialSearch?: string | null;
+  historyPanel: React.ReactElement;
+  onRefreshBadge: () => Promise<void>;
+  onUserNameSaved: (id: string, name: string) => void;
+}> = ({ initialSearch, historyPanel, onRefreshBadge, onUserNameSaved }) => {
   const { showToast } = useToastContext();
   
   const [activeTab, setActiveTab] = useState<'USERS' | 'VENDORS' | 'LOGS'>(initialSearch ? 'USERS' : 'VENDORS');
@@ -119,6 +125,9 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
   const [savingUserRole, setSavingUserRole] = useState(false);
 
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const listRequest = useRef(0);
+  const vendorRequest = useRef(0);
   const [loadError, setLoadError] = useState('');
   const [dataList, setDataList] = useState<any[]>([]);
   const [allVendors, setAllVendors] = useState<Pick<Vendor, 'id' | 'name'>[]>([]);
@@ -127,6 +136,8 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
   
   const [currentPage, setCurrentPage] = useState(1);
   const [itemsPerPage, setItemsPerPage] = useState(10); 
+  const view = { activeTab, currentPage, itemsPerPage, searchQuery, selectedVendorFilter, certFilter };
+  const currentView = useRef<typeof view | null>(view);
   
   const [importingUsers, setImportingUsers] = useState(false);
   const [importingVendors, setImportingVendors] = useState(false);
@@ -139,11 +150,13 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<any>(null);
   const [editForm, setEditForm] = useState<UserEditForm>(emptyUserEditForm);
+  const loadedUserForm = useRef<UserEditForm | null>(null);
   const [user360Enabled, setUser360Enabled] = useState(false);
   const [user360FlagReady, setUser360FlagReady] = useState(false);
   const [user360, setUser360] = useState<AdminUser360 | null>(null);
   const [user360Loading, setUser360Loading] = useState(false);
   const [user360Error, setUser360Error] = useState('');
+  const userFormDirty = !!user360 && JSON.stringify(loadedUserForm.current) !== JSON.stringify(editForm);
   const [isOtherNationality, setIsOtherNationality] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [vendorDialogOpen, setVendorDialogOpen] = useState(false);
@@ -168,8 +181,9 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
   const vendorFileInputRef = useRef<HTMLInputElement>(null);
   const editDialogRef = useRef<HTMLDivElement>(null);
   const editRequestRef = useRef(0);
+  const activeEditor = useRef<string | null>(null);
   const vendorDialogRef = useRef<HTMLDivElement>(null);
-  useDialogFocus(isEditModalOpen && !roleDialogUser, editDialogRef, () => setIsEditModalOpen(false));
+  useDialogFocus(isEditModalOpen && !roleDialogUser, editDialogRef, () => { if (!submitting) closeUserEdit(); });
   useDialogFocus(vendorDialogOpen, vendorDialogRef, () => setVendorDialogOpen(false));
 
   useEffect(() => {
@@ -190,38 +204,51 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
     return () => { active = false; };
   }, []);
 
-  const loadData = async (silent = false) => {
-    if (activeTab === 'LOGS') return;
-    if (!silent) {
-      setLoading(true);
-      setLoadError('');
-    }
-    try {
-      const [result, vendorRows] = await Promise.all([
-        api.getDirectoryPage({
-          section: activeTab,
-          page: currentPage,
-          pageSize: itemsPerPage === -1 ? 5000 : itemsPerPage,
-          search: searchQuery,
-          vendorFilter: activeTab === 'USERS' ? selectedVendorFilter : '',
-          certFilter: activeTab === 'USERS' ? certFilter : '',
-        }),
-        activeTab === 'USERS' ? api.getVendors().catch(() => null) : null,
-      ]);
+  // A write can finish after a page, filter or tab change. Refresh the view
+  // the administrator is looking at when it finishes.
+  useLayoutEffect(() => {
+    currentView.current = view;
+    return () => {
+      currentView.current = null;
+      listRequest.current += 1;
+    };
+  }, [activeTab, currentPage, itemsPerPage, searchQuery, selectedVendorFilter, certFilter]);
 
+  const loadData = async (silent = false, changedUserIds: string[] = []) => {
+    if (!currentView.current || currentView.current.activeTab === 'LOGS') return;
+    const { activeTab, currentPage, itemsPerPage, searchQuery, selectedVendorFilter, certFilter } = currentView.current;
+    const request = ++listRequest.current;
+    if (!silent) setLoading(true);
+    setLoadError('');
+    try {
+      const result = await api.getDirectoryPage({
+        section: activeTab,
+        page: currentPage,
+        pageSize: itemsPerPage === -1 ? 5000 : itemsPerPage,
+        search: searchQuery,
+        vendorFilter: activeTab === 'USERS' ? selectedVendorFilter : '',
+        certFilter: activeTab === 'USERS' ? certFilter : '',
+      });
+
+      if (request !== listRequest.current) return;
       setDataList(result.rows);
       setTotalItems(result.total);
       setUserStats(activeTab === 'USERS' ? result.stats : null);
+      if (activeTab === 'USERS' && result.total === 0) {
+        setSelectedIds(new Set());
+      } else if (changedUserIds.length && (searchQuery || selectedVendorFilter || certFilter)) {
+        const visibleIds = new Set(result.rows.map(row => row.id));
+        unselectUsers(changedUserIds.filter(id => !visibleIds.has(id)));
+      }
       const resultTotalPages = itemsPerPage === -1 ? 1 : Math.max(1, Math.ceil(result.total / itemsPerPage));
       if (currentPage > resultTotalPages) setCurrentPage(resultTotalPages);
 
-      if (vendorRows) setAllVendors(vendorRows);
-
     } catch (err: any) {
-      if (!silent) setLoadError(err?.message || 'ไม่สามารถโหลดข้อมูลได้');
+      if (request !== listRequest.current) return;
+      setLoadError(err?.message || 'ไม่สามารถโหลดข้อมูลได้');
       showToast('ไม่สามารถโหลดข้อมูลได้: ' + err.message, 'error');
     } finally {
-      if (!silent) setLoading(false);
+      if (request === listRequest.current) setLoading(false);
     }
   };
 
@@ -230,24 +257,50 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
     return () => window.clearTimeout(timer);
   }, [activeTab, currentPage, itemsPerPage, searchQuery, selectedVendorFilter, certFilter]);
 
-  // Auto-refresh every 60s (skip LOGS tab to avoid noise)
-  useEffect(() => {
-    if (activeTab === 'LOGS') return;
-    const timer = setInterval(() => { loadData(true); }, 60000);
-    return () => clearInterval(timer);
-  }, [activeTab, currentPage, itemsPerPage, searchQuery, selectedVendorFilter, certFilter]);
-
-  const loadVendorDuplicateGroups = async () => {
+  // Vendor options and duplicate groups don't depend on user filters or pagination.
+  const loadVendorInfo = async () => {
+    const tab = currentView.current?.activeTab;
+    if (!tab || tab === 'LOGS') return;
+    const request = ++vendorRequest.current;
     try {
-      setVendorDuplicateGroups(await api.getVendorDuplicateGroups());
-    } catch (duplicateError) {
-      console.error('Vendor duplicate report failed:', duplicateError);
-      setVendorDuplicateGroups([]);
+      if (tab === 'VENDORS') {
+        const groups = await api.getVendorDuplicateGroups();
+        if (request === vendorRequest.current) setVendorDuplicateGroups(groups);
+      } else {
+        const options = await api.getVendors();
+        if (request === vendorRequest.current) setAllVendors(options);
+      }
+    } catch {
+      if (request !== vendorRequest.current) return;
+      showToast(tab === 'VENDORS' ? 'โหลดข้อมูลบริษัทซ้ำไม่สำเร็จ กรุณาลองอีกครั้ง' : 'โหลดตัวเลือกบริษัทไม่สำเร็จ กรุณาลองอีกครั้ง', 'error');
     }
   };
 
+  const refreshDirectory = async () => {
+    setRefreshing(true);
+    try {
+      await Promise.all([loadData(), onRefreshBadge(), loadVendorInfo()]);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const refreshUsers = async (silent = false, changedUserIds: string[] = []) => {
+    if (currentView.current?.activeTab === 'USERS') await loadData(silent, changedUserIds);
+  };
+
+  const unselectUsers = (ids: string[]) => {
+    setSelectedIds(previous => {
+      if (!previous.size) return previous;
+      const next = new Set(previous);
+      ids.forEach(id => next.delete(id));
+      return next;
+    });
+  };
+
   useEffect(() => {
-    if (activeTab === 'VENDORS') void loadVendorDuplicateGroups();
+    void loadVendorInfo();
+    return () => { vendorRequest.current += 1; };
   }, [activeTab]);
 
   useEffect(() => {
@@ -313,7 +366,7 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
       const result = await api.adminSaveVendor({ id, name, status: newStatus, allowSimilar: true });
       if (!result?.saved) throw new Error('ไม่สามารถปรับสถานะบริษัทได้');
       showToast(`ปรับสถานะบริษัท ${name} เป็น ${newStatus} สำเร็จ`, 'success');
-      loadData();
+      await refreshDirectory();
     } catch (err: any) { showToast(err.message, 'error'); }
   };
 
@@ -386,7 +439,7 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
 
       showToast(editingVendor ? 'แก้ไขชื่อบริษัทสำเร็จ' : 'เพิ่มบริษัทสำเร็จ', 'success');
       closeVendorDialog(true);
-      await Promise.all([loadData(), loadVendorDuplicateGroups()]);
+      await refreshDirectory();
 
       if (result.created && vendorFormStatus === VendorStatus.PENDING) {
         try {
@@ -416,6 +469,7 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
   };
 
   const closeUserEdit = () => {
+    activeEditor.current = null;
     editRequestRef.current += 1;
     setIsEditModalOpen(false);
     setEditingUser(null);
@@ -427,7 +481,7 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
 
   const populateUser360Form = (detail: AdminUser360) => {
     const supplierAccess = detail.programs.find((program) => program.program_code === 'SUPPLIER_OUTSOURCE');
-    setEditForm({
+    const form: UserEditForm = {
       name: detail.profile.name || '',
       age: detail.profile.age == null ? '' : String(detail.profile.age),
       date_of_birth: detail.profile.date_of_birth || '',
@@ -442,12 +496,15 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
       access_start_date: supplierAccess?.access_start_date || '',
       access_end_date: supplierAccess?.access_end_date || '',
       reason: '',
-    });
+    };
+    loadedUserForm.current = form;
+    setEditForm(form);
     const nationalities = ['ไทย (Thai)', 'พม่า (Myanmar)', 'กัมพูชา (Cambodian)', 'ลาว (Lao)'];
     setIsOtherNationality(Boolean(detail.profile.nationality && !nationalities.includes(detail.profile.nationality)));
   };
 
   const handleEditUser = async (user: any) => {
+    activeEditor.current = user.id;
     let featureEnabled = user360Enabled;
     if (!user360FlagReady) {
       try {
@@ -455,6 +512,7 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
       } catch {
         featureEnabled = false;
       }
+      if (activeEditor.current !== user.id) return;
       setUser360Enabled(featureEnabled);
       setUser360FlagReady(true);
     }
@@ -481,17 +539,27 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
     setIsEditModalOpen(true);
 
     if (!featureEnabled) return;
+    await loadUser360(user.id);
+  };
+
+  const loadUser360 = async (userId: string, preserveDraft = false) => {
+    if (activeEditor.current !== userId) return;
     const requestId = editRequestRef.current + 1;
     editRequestRef.current = requestId;
     setUser360Loading(true);
+    setUser360Error('');
     try {
-      const detail = await api.getAdminUser360(user.id);
+      const detail = await api.getAdminUser360(userId);
       if (editRequestRef.current !== requestId) return;
       setUser360(detail);
-      populateUser360Form(detail);
+      if (!preserveDraft) populateUser360Form(detail);
     } catch (error: any) {
       if (editRequestRef.current !== requestId) return;
-      setUser360Error(error?.message || 'ไม่สามารถโหลดข้อมูล User 360 ได้');
+      if (preserveDraft) {
+        showToast('โหลดข้อมูล User 360 ล่าสุดไม่สำเร็จ กรุณาลองรีเฟรชอีกครั้ง', 'warning');
+      } else {
+        setUser360Error(error?.message || 'ไม่สามารถโหลดข้อมูล User 360 ได้');
+      }
     } finally {
       if (editRequestRef.current === requestId) setUser360Loading(false);
     }
@@ -502,6 +570,7 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
     setSubmitting(true);
     try {
       const expiryVal = editForm.induction_expiry ? new Date(editForm.induction_expiry).toISOString() : null;
+      let savedName = editForm.name;
       if (user360Enabled) {
         if (!user360 || user360Loading) throw new Error('ข้อมูล User 360 ยังไม่พร้อม กรุณาลองใหม่');
         if (user360.profile.is_active && editForm.programs.length === 0) throw new Error('ผู้ใช้ที่ Active ต้องมีอย่างน้อยหนึ่ง Training Program');
@@ -529,7 +598,7 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
           accessEndDate: editForm.programs.includes('SUPPLIER_OUTSOURCE') ? editForm.access_end_date || null : null,
           reason: editForm.reason.trim(),
         });
-        setUser360(updated);
+        savedName = updated.profile.name;
       } else {
         const { error } = await supabase.rpc('admin_update_user_profile', {
           user_id_param: editingUser.id,
@@ -541,19 +610,17 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
         });
         if (error) throw error;
       }
+      if (savedName !== (user360?.profile.name ?? editingUser.name)) onUserNameSaved(editingUser.id, savedName);
       showToast('อัปเดตข้อมูลพนักงานสำเร็จ', 'success');
-      closeUserEdit();
-      await loadData();
+      if (activeEditor.current === editingUser.id) closeUserEdit();
+      await refreshUsers(false, [editingUser.id]);
     } catch (err: any) { showToast(err.message, 'error'); } 
     finally { setSubmitting(false); }
   };
 
   const reloadEditingUser360 = async () => {
     if (!editingUser?.id) return;
-    const detail = await api.getAdminUser360(editingUser.id);
-    setUser360(detail);
-    populateUser360Form(detail);
-    await loadData(true);
+    await Promise.all([loadUser360(editingUser.id, true), refreshUsers(true, [editingUser.id])]);
   };
 
   const handleToggleUserBan = async (id: string, name: string, currentStatus: boolean) => {
@@ -567,7 +634,7 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
           });
           if (error) throw error;
           showToast(`${actionText} สำเร็จ`, 'success');
-          loadData();
+          await refreshUsers();
       } catch (err: any) {
           showToast(`ไม่สามารถ ${actionText} ได้: ` + err.message, 'error');
       }
@@ -667,10 +734,12 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
       setImportingUsers(true);
       let success = 0;
       let fail = 0;
+      const savedRows = new Set<number>();
+      const savedIds: string[] = [];
       try {
         for (const row of pendingImport.rows) {
           if (row.issues.some((issue) => issue.level === 'error')) continue;
-          const { error } = await supabase.rpc('admin_upsert_staged_user', {
+          const { data, error } = await supabase.rpc('admin_upsert_staged_user', {
             national_id_param: row.nationalId,
             name_param: row.name,
             vendor_id_param: row.vendorId,
@@ -680,15 +749,22 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
             induction_expiry_param: row.inductionExpiry,
           });
           if (error) { console.error(`User import row ${row.rowNumber}:`, error.message); fail++; }
-          else success++;
+          else {
+            success++;
+            savedRows.add(row.rowNumber);
+            if (typeof data === 'string') savedIds.push(data);
+          }
         }
         setPendingImport(null);
         showToast(`นำเข้าพนักงานสำเร็จ ${success} รายการ${fail ? ` · ไม่สำเร็จ ${fail}` : ''}`, fail > 0 ? 'error' : 'success');
-        await loadData();
       } catch (error: any) {
         console.error('User import failed:', error);
-        showToast(error?.message || 'นำเข้าพนักงานไม่สำเร็จ กรุณาลองใหม่', 'error');
+        if (success) {
+          setPendingImport({ ...pendingImport, rows: pendingImport.rows.filter(row => !savedRows.has(row.rowNumber)) });
+          showToast(`นำเข้าแล้ว ${success} รายการ ก่อนหยุดทำงาน กรุณาตรวจสอบรายการที่เหลือ`, 'warning');
+        } else showToast(error?.message || 'นำเข้าพนักงานไม่สำเร็จ กรุณาลองใหม่', 'error');
       } finally {
+        if (success) await refreshUsers(false, savedIds);
         setImportingUsers(false);
       }
       return;
@@ -698,12 +774,16 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
     let successCount = 0;
     let duplicateCount = 0;
     let similarCount = 0;
+    const savedRows = new Set<number>();
     const reviewItems: VendorImportReviewItem[] = [];
     try {
       for (const row of pendingImport.rows) {
         if (row.issues.some((issue) => issue.level === 'error')) continue;
         const result = await api.adminSaveVendor({ name: row.name, status: VendorStatus.APPROVED, allowSimilar: false });
-        if (result.saved) successCount++;
+        if (result.saved) {
+          successCount++;
+          savedRows.add(row.rowNumber);
+        }
         else if (result.reason === 'EXACT') {
           duplicateCount++;
           reviewItems.push({
@@ -723,14 +803,17 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
       setVendorImportReviewOpen(reviewItems.length > 0);
       if (successCount > 0) {
         showToast(`นำเข้าสำเร็จ ${successCount} บริษัท · ซ้ำ ${duplicateCount} · ชื่อคล้ายรอตรวจ ${similarCount}`, 'success');
-        await Promise.all([loadData(), loadVendorDuplicateGroups()]);
       } else if (duplicateCount > 0 || similarCount > 0) {
         showToast(`ไม่มีรายการใหม่: ซ้ำ ${duplicateCount} · ชื่อคล้ายรอตรวจ ${similarCount}`, 'info');
       } else showToast('ไม่พบข้อมูลที่จะนำเข้า', 'error');
     } catch (error: any) {
       console.error('Vendor import failed:', error);
-      showToast(error?.message || 'นำเข้าบริษัทไม่สำเร็จ กรุณาลองใหม่', 'error');
+      if (successCount) {
+        setPendingImport({ ...pendingImport, rows: pendingImport.rows.filter(row => !savedRows.has(row.rowNumber)) });
+        showToast(`นำเข้าแล้ว ${successCount} บริษัท ก่อนหยุดทำงาน กรุณาตรวจสอบรายการที่เหลือ`, 'warning');
+      } else showToast(error?.message || 'นำเข้าบริษัทไม่สำเร็จ กรุณาลองใหม่', 'error');
     } finally {
+      if (successCount) await refreshDirectory();
       setImportingVendors(false);
     }
   };
@@ -767,7 +850,7 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
         ? { ...candidate, resolution: { kind: 'CREATED_NEW', vendorName: result.vendor?.name || item.inputName } }
         : candidate));
       showToast(`เพิ่มบริษัทใหม่ ${result.vendor?.name || item.inputName} แล้ว`, 'success');
-      await Promise.all([loadData(), loadVendorDuplicateGroups()]);
+      await refreshDirectory();
     } catch (error: any) {
       showToast(error?.message || 'เพิ่มบริษัทไม่สำเร็จ กรุณาลองใหม่', 'error');
     } finally {
@@ -790,7 +873,7 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
     try {
       await api.adminArchiveVendor(id);
       showToast('เก็บบริษัทแล้ว โดยยังรักษาข้อมูลเชื่อมโยงเดิม', 'success');
-      loadData();
+      await refreshDirectory();
     } catch (archiveError: any) {
       showToast(archiveError?.message || 'ไม่สามารถเก็บบริษัทได้', 'error');
     }
@@ -800,7 +883,7 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
     const name = window.prompt("ชื่อ-นามสกุล:");
     const nid = window.prompt("เลขบัตรประชาชน:");
     if (!name || !nid) return;
-    const { error } = await supabase.rpc('admin_upsert_staged_user', {
+    const { data, error } = await supabase.rpc('admin_upsert_staged_user', {
       national_id_param: nid,
       name_param: name,
       vendor_id_param: null,
@@ -809,22 +892,25 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
       nationality_param: 'ไทย (Thai)',
       induction_expiry_param: null,
     });
-    if (error) showToast(error.message, 'error'); else { showToast('Success', 'success'); loadData(); }
+    if (error) return showToast(error.message, 'error');
+    showToast('Success', 'success');
+    await refreshUsers(false, typeof data === 'string' ? [data] : []);
   };
 
   const handleDeleteUser = async (id: string, name: string) => {
     if (!window.confirm(`ยืนยันการระงับและเก็บบัญชี "${name}"?\nประวัติการสอบ ใบอนุญาต และ Audit Log จะถูกเก็บไว้ทั้งหมด`)) return;
     
+    const previousView = currentView.current;
     setLoading(true);
     try {
       await api.adminArchiveUser(id);
       showToast(`เก็บบัญชี ${name} แล้ว โดยรักษาประวัติทั้งหมด`, 'success');
-      loadData();
+      unselectUsers([id]);
+      await refreshUsers();
     } catch (err: any) { 
       console.error("Delete Error:", err);
       showToast('ไม่สามารถลบได้: ' + err.message, 'error'); 
-    } finally { 
-      setLoading(false); 
+      if (currentView.current === previousView) setLoading(false);
     }
   };
 
@@ -838,7 +924,7 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
     try {
       await api.adminResetUserPin(id);
       showToast(`รีเซต PIN ของ ${name} แล้ว กรุณาแจ้งให้ใช้เลขบัตร 6 หลักท้ายภายใน 30 นาที`, 'success');
-      await loadData();
+      await refreshUsers();
     } catch (error: any) {
       showToast(error?.message || 'ไม่สามารถรีเซต PIN ได้', 'error');
     } finally {
@@ -849,7 +935,9 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
   const handleResetTraining = async (id: string, name: string) => {
     if(!window.confirm("Reset induction status for this user?")) return;
     const { error } = await supabase.rpc('admin_reset_induction', { user_ids_param: [id] });
-    if (error) showToast(error.message, 'error'); else { showToast('Reset Complete', 'success'); loadData(); }
+    if (error) return showToast(error.message, 'error');
+    showToast('Reset Complete', 'success');
+    await refreshUsers(false, [id]);
   };
 
   const handleConfirmUserRole = async (role: 'ADMIN' | 'USER') => {
@@ -866,7 +954,10 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
         ? `เปลี่ยนสิทธิ์ ${roleDialogUser.name} เป็น ${role === 'ADMIN' ? 'ผู้ดูแลระบบ' : 'ผู้ใช้งานทั่วไป'} แล้ว`
         : 'สิทธิ์ผู้ใช้งานไม่มีการเปลี่ยนแปลง', 'success');
       setRoleDialogUser(null);
-      await loadData(true);
+      await Promise.all([
+        refreshUsers(true),
+        result.changed && user360?.profile.id === result.user_id && loadUser360(result.user_id, true),
+      ]);
     } catch (error: any) {
       const messages: Record<string, string> = {
         'You cannot change your own role': 'ไม่สามารถเปลี่ยนสิทธิ์บัญชีที่กำลังใช้งานอยู่ได้',
@@ -920,8 +1011,8 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
       const { error } = await supabase.rpc('admin_reset_induction', { user_ids_param: ids });
       if (error) throw error;
       showToast(`Reset ${ids.length} users`, 'success');
-      setSelectedIds(new Set());
-      loadData();
+      unselectUsers(ids);
+      await refreshUsers();
     } catch (err: any) {
       showToast(err.message, 'error');
     } finally {
@@ -1142,7 +1233,8 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
                 </button>
                 
                 <button onClick={handleExport} className="min-h-11 flex-1 md:flex-none bg-white text-slate-600 border border-slate-200 px-4 py-3 rounded-xl font-black text-[10px] uppercase hover:bg-slate-50 transition-all flex items-center justify-center gap-2 shadow-sm"><Download size={14}/> Export</button>
-                <button onClick={() => loadData()} className="flex-none min-h-11 min-w-11 p-3 bg-slate-50 text-slate-400 rounded-xl hover:text-blue-600 transition-all active:scale-95 shadow-sm" aria-label="รีเฟรชข้อมูล"><RotateCcw size={18}/></button>
+                <RefreshButton label={activeTab === 'USERS' ? 'รีเฟรชรายชื่อผู้ใช้' : 'รีเฟรชรายชื่อบริษัท'}
+                  onRefresh={refreshDirectory} busy={loading || refreshing} disabled={importingVendors || importingUsers || bulkLoading} />
                 <button onClick={activeTab === 'USERS' ? handleAddUser : handleAddVendor} className="min-h-11 w-full sm:w-auto bg-blue-600 text-white px-6 py-3 rounded-xl font-black text-[10px] uppercase hover:bg-slate-900 transition-all shadow-lg active:scale-95 flex items-center justify-center gap-2"><Plus size={14}/> New Entry</button>
           </div>
         </div>
@@ -1242,9 +1334,11 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
                             aria-label="เลือกผู้ใช้ทั้งหมดในหน้านี้"
                             className="w-4 h-4 rounded border-slate-300 cursor-pointer accent-blue-600"
                             checked={dataList.length > 0 && dataList.every((i: any) => selectedIds.has(i.id))}
-                            onChange={() => setSelectedIds(prev =>
-                              prev.size === dataList.length ? new Set() : new Set(dataList.map((i: any) => i.id))
-                            )}
+                            onChange={event => {
+                              const pageIds = dataList.map(item => item.id);
+                              if (event.target.checked) setSelectedIds(previous => new Set([...previous, ...pageIds]));
+                              else unselectUsers(pageIds);
+                            }}
                           />
                         </th>
                       )}
@@ -1652,13 +1746,18 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
                   </button>
                 </div>
               )}
-              {user360Enabled && user360Loading && (
+              {user360Enabled && <div className="mb-4 flex flex-wrap items-center justify-end gap-2">
+                {userFormDirty && <p id="user360-refresh-hint" className="text-xs text-slate-600">มีข้อมูลที่ยังไม่ได้บันทึก กรุณาบันทึกหรือแก้กลับเป็นค่าเดิมก่อนรีเฟรช</p>}
+                <RefreshButton label="รีเฟรชข้อมูล User 360" onRefresh={() => loadUser360(editingUser.id)}
+                  busy={user360Loading} disabled={submitting || userFormDirty} describedBy={userFormDirty ? 'user360-refresh-hint' : undefined} />
+              </div>}
+              {user360Enabled && user360Loading && !user360 && (
                 <div className="flex min-h-48 items-center justify-center gap-3 text-sm font-bold text-slate-500"><Loader2 className="animate-spin" size={20}/> กำลังโหลดข้อมูล User 360</div>
               )}
               {user360Enabled && user360Error && !user360Loading && (
                 <div role="alert" className="rounded-2xl border border-red-200 bg-red-50 p-4 text-sm font-bold text-red-700">{user360Error}</div>
               )}
-              {(!user360Enabled || (user360 && !user360Loading && !user360Error)) && <>
+              {(!user360Enabled || user360) && <fieldset className="min-w-0" disabled={user360Enabled && (user360Loading || !!user360Error)}>
               <div className="space-y-4">
                   <div className="space-y-1">
                       <label className="text-[10px] font-black text-slate-600 uppercase tracking-widest ml-1">Full Name</label>
@@ -1726,7 +1825,7 @@ const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: Rea
                     {submitting ? <Loader2 className="animate-spin" size={16} /> : 'Save Protocol'}
                   </button>
               </div>
-              </>}
+              </fieldset>}
           </div>
         </div>
       )}

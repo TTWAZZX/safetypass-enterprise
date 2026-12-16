@@ -1,28 +1,38 @@
 import React, { useEffect, useState } from 'react';
 import { supabase } from '../services/supabaseClient';
 import { Clock, CheckCircle2, XCircle, Calendar, ArrowLeft, Loader2 } from 'lucide-react';
+import RefreshButton from './RefreshButton';
 
 const ExamHistory: React.FC<{ userId: string; onBack: () => void }> = ({ userId, onBack }) => {
-  const [history, setHistory] = useState<any[]>([]);
+  const [result, setResult] = useState<{ userId: string; rows: any[] } | null>(null);
+  const history = result?.userId === userId ? result.rows : [];
   const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+  const [revision, setRevision] = useState(0);
 
   useEffect(() => {
+    const controller = new AbortController();
     const fetchHistory = async () => {
+      setLoading(true);
+      setFailed(false);
       try {
-        const { data } = await supabase
+        const { data, error } = await supabase
           .from('exam_history')
           .select('*')
           .eq('user_id', userId)
-          .order('created_at', { ascending: false });
-        setHistory(data || []);
-      } catch (err) {
-        console.error("Error fetching history:", err);
+          .order('created_at', { ascending: false })
+          .abortSignal(controller.signal);
+        if (error) throw error;
+        if (!controller.signal.aborted) setResult({ userId, rows: data || [] });
+      } catch {
+        if (!controller.signal.aborted) setFailed(true);
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     };
-    fetchHistory();
-  }, [userId]);
+    void fetchHistory();
+    return () => controller.abort();
+  }, [userId, revision]);
 
   return (
     <div className="max-w-2xl mx-auto p-4 md:p-6 animate-in fade-in duration-500 text-left">
@@ -43,16 +53,20 @@ const ExamHistory: React.FC<{ userId: string; onBack: () => void }> = ({ userId,
         </div>
       </div>
 
-      <h3 className="text-xl font-black text-slate-900 mb-6 px-1 uppercase tracking-tight">
-        ประวัติการสอบของคุณ
-      </h3>
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-xl font-black text-slate-900 tracking-tight">ประวัติการสอบของคุณ</h3>
+        <RefreshButton label="รีเฟรชประวัติการสอบ" busy={loading} onRefresh={() => setRevision(value => value + 1)} />
+      </div>
 
-      {loading ? (
+      {failed && <p role="alert" className="mb-4 rounded-xl bg-red-50 p-3 text-sm text-red-800">
+        โหลดประวัติการสอบไม่สำเร็จ {history.length > 0 && 'กำลังแสดงข้อมูลเดิม '}กรุณากดรีเฟรชอีกครั้ง
+      </p>}
+      {loading && !history.length ? (
         <div className="flex flex-col items-center justify-center py-20 text-slate-400 gap-3">
           <Loader2 className="w-8 h-8 animate-spin text-blue-600" />
           <p className="text-[10px] font-black uppercase tracking-widest">Loading Records...</p>
         </div>
-      ) : history.length === 0 ? (
+      ) : failed && !history.length ? null : history.length === 0 ? (
         <div className="bg-white border-2 border-dashed border-slate-200 rounded-[2rem] py-16 text-center shadow-sm">
           <div className="bg-slate-50 w-16 h-16 rounded-full flex items-center justify-center mx-auto mb-4">
             <Clock className="text-slate-300" size={32} />

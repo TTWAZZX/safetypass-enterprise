@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { supabase } from '../services/supabaseClient';
+import RefreshButton from './RefreshButton';
 import { 
   ShieldCheck, 
   ShieldAlert, 
@@ -20,16 +21,29 @@ const maskNationalId = (id: string): string => {
 
 const VerifyPage: React.FC = () => {
   // ✅ มีสถานะ EXPIRED แยกออกมาให้ชัดเจน
-  const [status, setStatus] = useState<'LOADING' | 'VALID' | 'EXPIRED' | 'NOT_FOUND' | 'SUSPENDED'>('LOADING');
+  const [status, setStatus] = useState<'LOADING' | 'VALID' | 'EXPIRED' | 'NOT_FOUND' | 'SUSPENDED' | 'ERROR'>('LOADING');
   const [userData, setUserData] = useState<any>(null);
-  const [errorMsg, setErrorMsg] = useState<string>(''); 
+  const [revision, setRevision] = useState(0);
 
   // ✅ เพิ่ม State สำหรับแยกว่ากำลังตรวจบัตรประเภทไหน และวันหมดอายุคือวันไหน
   const [verifyMode, setVerifyMode] = useState<'INDUCTION' | 'WORK_PERMIT' | 'SUPPLIER_OUTSOURCE'>('INDUCTION');
   const [verifiedExpiryDate, setVerifiedExpiryDate] = useState<string | null>(null);
   const [activePermitObj, setActivePermitObj] = useState<any>(null);
 
+  const refresh = () => {
+    if (status === 'LOADING') return;
+    // Never keep showing an old authorization during a new verification.
+    setStatus('LOADING');
+    setUserData(null);
+    setActivePermitObj(null);
+    setVerifiedExpiryDate(null);
+    setRevision(value => value + 1);
+  };
+  const refreshButton = <RefreshButton label="รีเฟรชสถานะบัตร" onRefresh={refresh} busy={status === 'LOADING'} />;
+
   useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
     try {
       const urlParams = new URLSearchParams(window.location.search);
       let userId = urlParams.get('id');
@@ -47,34 +61,35 @@ const VerifyPage: React.FC = () => {
       }
 
       if (supplierToken) {
-        checkSupplierOutsourceStatus(supplierToken);
+        void checkSupplierOutsourceStatus(signal, supplierToken);
       } else if (workPermitToken) {
-        checkPermitStatus(workPermitToken, true);
+        void checkPermitStatus(signal, workPermitToken, true);
       } else if (inductionToken) {
-        checkUserStatus(inductionToken, true);
+        void checkUserStatus(signal, inductionToken, true);
       } else if (permitId) {
-        checkPermitStatus(permitId);
+        void checkPermitStatus(signal, permitId);
       } else if (userId) {
-        checkUserStatus(decodeURIComponent(userId));
+        void checkUserStatus(signal, decodeURIComponent(userId));
       } else {
         setStatus('NOT_FOUND');
       }
-    } catch (err: any) {
-      console.error(err);
-      setErrorMsg(err.message);
+    } catch {
       setStatus('NOT_FOUND');
     }
-  }, []);
+    return () => controller.abort();
+  }, [revision]);
 
-  const checkSupplierOutsourceStatus = async (token: string) => {
+  const checkSupplierOutsourceStatus = async (signal: AbortSignal, token: string) => {
     try {
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(token)) {
         setStatus('NOT_FOUND');
         return;
       }
-      const { data, error } = await supabase.rpc('verify_supplier_outsource_pass', { token_param: token });
+      const { data, error } = await supabase.rpc('verify_supplier_outsource_pass', { token_param: token }).abortSignal(signal);
+      if (signal.aborted) return;
+      if (error) throw error;
       const pass = data?.[0];
-      if (error || !pass) {
+      if (!pass) {
         setStatus('NOT_FOUND');
         return;
       }
@@ -91,18 +106,20 @@ const VerifyPage: React.FC = () => {
       setVerifiedExpiryDate(pass.expires_at);
       setActivePermitObj(null);
       setStatus(pass.is_active ? 'VALID' : 'EXPIRED');
-    } catch (err: any) {
-      setErrorMsg(err.message);
-      setStatus('NOT_FOUND');
+    } catch {
+      if (!signal.aborted) setStatus('ERROR');
     }
   };
 
-  const checkPermitStatus = async (value: string, isToken = false) => {
+  const checkPermitStatus = async (signal: AbortSignal, value: string, isToken = false) => {
     try {
-      const { data, error } = isToken
-        ? await supabase.rpc('verify_work_permit_token', { token_param: value })
-        : await supabase.rpc('verify_safety_pass', { permit_no_param: value });
-      if (error || !data?.[0]) {
+      const query = isToken
+        ? supabase.rpc('verify_work_permit_token', { token_param: value })
+        : supabase.rpc('verify_safety_pass', { permit_no_param: value });
+      const { data, error } = await query.abortSignal(signal);
+      if (signal.aborted) return;
+      if (error) throw error;
+      if (!data?.[0]) {
         setStatus('NOT_FOUND');
         return;
       }
@@ -114,13 +131,12 @@ const VerifyPage: React.FC = () => {
       setVerifiedExpiryDate(pass.expire_date);
       setActivePermitObj(permit);
       setStatus(pass.is_active ? 'VALID' : 'EXPIRED');
-    } catch (err: any) {
-      setErrorMsg(err.message);
-      setStatus('NOT_FOUND');
+    } catch {
+      if (!signal.aborted) setStatus('ERROR');
     }
   };
 
-  const checkUserStatus = async (id: string, isToken = false) => {
+  const checkUserStatus = async (signal: AbortSignal, id: string, isToken = false) => {
     try {
       const normalizedId = id.trim();
       if (!isToken && !/^\d{13}$/.test(normalizedId)) {
@@ -128,9 +144,11 @@ const VerifyPage: React.FC = () => {
         return;
       }
 
-      const { data, error } = isToken
-        ? await supabase.rpc('verify_induction_pass_token', { token_param: normalizedId })
-        : await supabase.rpc('verify_induction_pass', { national_id_param: normalizedId });
+      const query = isToken
+        ? supabase.rpc('verify_induction_pass_token', { token_param: normalizedId })
+        : supabase.rpc('verify_induction_pass', { national_id_param: normalizedId });
+      const { data, error } = await query.abortSignal(signal);
+      if (signal.aborted) return;
       if (error) throw error;
 
       const pass = data?.[0];
@@ -155,28 +173,27 @@ const VerifyPage: React.FC = () => {
 
       const expiryTime = pass.induction_expiry ? new Date(pass.induction_expiry).getTime() : 0;
       setStatus(expiryTime > Date.now() ? 'VALID' : 'EXPIRED');
-    } catch (err: any) {
-      console.error('Verification error:', err);
-      setErrorMsg(err.message);
-      setStatus('NOT_FOUND');
+    } catch {
+      if (!signal.aborted) setStatus('ERROR');
     }
   };
 
-  if (status === 'LOADING' || (status !== 'NOT_FOUND' && status !== 'SUSPENDED' && !userData)) {
+  if (status === 'LOADING' || ((status === 'VALID' || status === 'EXPIRED') && !userData)) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 p-6">
         <div className="relative">
           <Loader2 className="w-16 h-16 text-blue-600 animate-spin" strokeWidth={1.5} />
           <Fingerprint className="absolute inset-0 m-auto w-6 h-6 text-blue-400 animate-pulse" />
         </div>
-        <p className="text-slate-500 font-black uppercase text-[10px] tracking-[0.3em] mt-6 animate-pulse">
+        <p role="status" className="text-slate-500 font-black uppercase text-[10px] tracking-[0.3em] mt-6 animate-pulse">
           Authenticating Identity...
         </p>
+        {revision > 0 && <div className="mt-4">{refreshButton}</div>}
       </div>
     );
   }
 
-  if (status === 'NOT_FOUND' || status === 'SUSPENDED') {
+  if (status === 'NOT_FOUND' || status === 'SUSPENDED' || status === 'ERROR') {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-[#f8fafc] p-8 text-center">
         <div className="bg-white p-8 rounded-[2.5rem] shadow-xl border border-slate-100 max-w-sm w-full">
@@ -184,12 +201,13 @@ const VerifyPage: React.FC = () => {
             <AlertTriangle className="w-10 h-10 text-red-500" />
           </div>
           <h1 className="text-xl font-black text-slate-800 uppercase tracking-tight">
-              {status === 'SUSPENDED' ? 'Account Suspended' : 'Record Not Found'}
+              {status === 'ERROR' ? 'ตรวจสอบสถานะบัตรไม่สำเร็จ' : status === 'SUSPENDED' ? 'Account Suspended' : 'Record Not Found'}
           </h1>
-          <p className="text-sm text-slate-400 font-bold mt-2 leading-relaxed">
-            {status === 'SUSPENDED' ? 'สิทธิ์ของคุณถูกระงับชั่วคราว โปรดติดต่อเจ้าหน้าที่' : 'ข้อมูลไม่ถูกต้อง หรือไม่มีรหัสนี้อยู่ในระบบ'}
+          <p role="alert" className="text-sm text-slate-600 font-bold mt-2 leading-relaxed">
+            {status === 'ERROR' ? 'กรุณาตรวจสอบการเชื่อมต่อแล้วกดรีเฟรชอีกครั้ง'
+              : status === 'SUSPENDED' ? 'สิทธิ์ของคุณถูกระงับชั่วคราว โปรดติดต่อเจ้าหน้าที่' : 'ข้อมูลไม่ถูกต้อง หรือไม่มีรหัสนี้อยู่ในระบบ'}
           </p>
-          {errorMsg && <p className="text-[9px] text-red-400 mt-2 font-mono break-words">{errorMsg}</p>}
+          <div className="mt-4 flex justify-center">{refreshButton}</div>
           <button onClick={() => window.location.href = '/'} className="mt-8 w-full py-4 bg-slate-900 text-white font-black rounded-2xl text-[10px] uppercase tracking-widest active:scale-95 transition-all">
             Back to Home
           </button>
@@ -315,6 +333,7 @@ const VerifyPage: React.FC = () => {
         </div>
 
         <div className="p-5 bg-slate-50 text-center border-t border-slate-100 space-y-1">
+          <div className="flex justify-center pb-2">{refreshButton}</div>
           <div className="flex items-center justify-center gap-1.5 text-slate-400">
              <Clock size={12} className="opacity-60" />
              <p className="text-[9px] font-black uppercase tracking-widest">

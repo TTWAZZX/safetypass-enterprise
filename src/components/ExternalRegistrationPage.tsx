@@ -4,6 +4,7 @@ import { supabase } from '../services/supabaseClient';
 import { api } from '../services/supabaseApi';
 import { filterVendors } from '../utils/vendorSearch';
 import type { Vendor } from '../types';
+import RefreshButton from './RefreshButton';
 
 type UserType = 'CONTRACTOR' | 'SUPPLIER' | 'OUTSOURCE';
 type PageMode = 'FORM' | 'RESULT' | 'STATUS' | 'EDIT';
@@ -48,6 +49,7 @@ const ExternalRegistrationPage: React.FC = () => {
   const [featureLoading, setFeatureLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [loadingStatus, setLoadingStatus] = useState(initialMode === 'STATUS');
+  const [statusRevision, setStatusRevision] = useState(0);
   const [loadingEdit, setLoadingEdit] = useState(initialMode === 'EDIT');
   const [error, setError] = useState('');
   const [emailNotice, setEmailNotice] = useState('');
@@ -84,19 +86,49 @@ const ExternalRegistrationPage: React.FC = () => {
     ? filterVendors(vendors, form.companyName)
     : [];
 
+  const refreshStatus = () => {
+    if (loadingStatus) return;
+    setLoadingStatus(true);
+    setError('');
+    setStatusData(null);
+    setStatusRevision(value => value + 1);
+  };
+
   useEffect(() => {
-    if (!hasTrackingLink || !['STATUS', 'EDIT'].includes(initialMode)) return;
+    if (!hasTrackingLink || initialMode !== 'STATUS') return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const loadStatus = async () => {
+      try {
+        const { data, error: statusError } = await supabase.rpc('get_external_access_application_status', {
+          request_no_param: requestNo,
+          tracking_token_param: trackingToken,
+        }).abortSignal(signal);
+        if (signal.aborted) return;
+        if (statusError) throw statusError;
+        setStatusData(data);
+        if (!data) setError('ไม่พบข้อมูลคำขอ หรือ Tracking Link ไม่ถูกต้อง');
+      } catch {
+        if (!signal.aborted) setError('โหลดสถานะคำขอไม่สำเร็จ กรุณาตรวจสอบการเชื่อมต่อแล้วกดรีเฟรชอีกครั้ง');
+      } finally {
+        if (!signal.aborted) setLoadingStatus(false);
+      }
+    };
+    void loadStatus();
+    return () => controller.abort();
+  }, [hasTrackingLink, initialMode, requestNo, trackingToken, statusRevision]);
+
+  useEffect(() => {
+    if (!hasTrackingLink || initialMode !== 'EDIT') return;
     const loadLinkData = async () => {
-      if (initialMode === 'EDIT') setLoadingEdit(true);
-      else setLoadingStatus(true);
-      const rpcName = initialMode === 'EDIT' ? 'get_external_access_application_edit_form' : 'get_external_access_application_status';
-      const { data, error: linkError } = await supabase.rpc(rpcName, {
+      setLoadingEdit(true);
+      const { data, error: linkError } = await supabase.rpc('get_external_access_application_edit_form', {
         request_no_param: requestNo,
         tracking_token_param: trackingToken,
       });
       if (linkError || !data) {
-        setError(initialMode === 'EDIT' ? 'ไม่สามารถเปิดแบบฟอร์มแก้ไขได้ ลิงก์อาจหมดอายุหรือคำขอไม่อยู่ในสถานะที่แก้ไขได้' : 'ไม่พบข้อมูลคำขอ หรือ Tracking Link ไม่ถูกต้อง');
-      } else if (initialMode === 'EDIT') {
+        setError('ไม่สามารถเปิดแบบฟอร์มแก้ไขได้ ลิงก์อาจหมดอายุหรือคำขอไม่อยู่ในสถานะที่แก้ไขได้');
+      } else {
         const editable = data as EditFormData;
         setEditData(editable);
         setForm({
@@ -112,11 +144,8 @@ const ExternalRegistrationPage: React.FC = () => {
           coordinators: editable.coordinators.length > 0 ? editable.coordinators : [''],
           pdpa: true,
         });
-      } else {
-        setStatusData(data);
       }
       setLoadingEdit(false);
-      setLoadingStatus(false);
     };
     void loadLinkData();
   }, [hasTrackingLink, initialMode, requestNo, trackingToken]);
@@ -137,7 +166,10 @@ const ExternalRegistrationPage: React.FC = () => {
   const sendSubmissionEmail = async (requestNumber: string, token: string) => {
     try {
       const emailResponse = await fetch('/api/send-external-registration-submission', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ requestNo: requestNumber, trackingToken: token }) });
-      if (!emailResponse.ok) setEmailNotice('บันทึกคำขอแล้ว แต่ระบบยังส่ง Email ไม่สำเร็จ Admin สามารถตรวจสอบและส่งซ้ำได้');
+      const outcome = await emailResponse.json().catch(() => null);
+      if (!emailResponse.ok || !outcome?.success || !(outcome.sent > 0)) {
+        setEmailNotice('บันทึกคำขอแล้ว แต่ยังยืนยันการส่งอีเมลไม่ได้ กรุณาเก็บลิงก์ติดตามสถานะไว้');
+      }
     } catch {
       setEmailNotice('บันทึกคำขอแล้ว แต่ระบบยังไม่สามารถส่ง Email ได้');
     }
@@ -145,6 +177,7 @@ const ExternalRegistrationPage: React.FC = () => {
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (submitting) return;
     setError('');
     setEmailNotice('');
     const coordinators = form.coordinators.map((name) => name.trim()).filter(Boolean);
@@ -215,8 +248,16 @@ const ExternalRegistrationPage: React.FC = () => {
 
   if (featureLoading) return <PageShell><LoadingState label="กำลังตรวจสอบสถานะระบบ" /></PageShell>;
   if (!featureEnabled && mode === 'FORM') return <PageShell><EmptyState onBack={() => { window.location.href = '/'; }} /></PageShell>;
-  if (mode === 'RESULT' && result) return <PageShell><ResultView result={result} trackingUrl={trackingUrl} emailNotice={emailNotice} onNew={resetForm} /></PageShell>;
-  if (mode === 'STATUS') return <PageShell><StatusView loading={loadingStatus} data={statusData} error={error} editUrl={editUrl} onBack={() => { window.location.href = '/external-registration'; }} /></PageShell>;
+  if (mode === 'RESULT' && result) return <PageShell><ResultView result={result} trackingUrl={trackingUrl} emailNotice={emailNotice} sending={submitting} onNew={resetForm} /></PageShell>;
+  if (mode === 'STATUS') return <PageShell>
+    <div className="mb-3 flex items-center justify-between gap-3">
+      <h2 className="text-base font-black text-slate-900">ติดตามสถานะคำขอ</h2>
+      <RefreshButton label="รีเฟรชสถานะคำขอ" busy={loadingStatus} onRefresh={refreshStatus} />
+    </div>
+    <div aria-live="polite" aria-busy={loadingStatus}>
+      <StatusView loading={loadingStatus} data={statusData} error={error} editUrl={editUrl} onBack={() => { window.location.href = '/external-registration'; }} />
+    </div>
+  </PageShell>;
   if (mode === 'EDIT' && (loadingEdit || !editData)) return <PageShell><LoadingState label="กำลังโหลดข้อมูลเดิมสำหรับแก้ไข" />{error && <p className="mt-4 text-center text-xs font-bold text-red-700">{error}</p>}</PageShell>;
 
   return <PageShell>
@@ -261,7 +302,7 @@ const PageShell: React.FC<React.PropsWithChildren> = ({ children }) => <div clas
 const SectionTitle = ({ icon, title, description }: { icon: React.ReactNode; title: string; description: string }) => <div className="flex items-start gap-3"><div className="rounded-xl bg-blue-50 p-2 text-blue-700">{icon}</div><div><h2 className="text-base font-black text-slate-900">{title}</h2><p className="mt-1 text-[10px] font-bold text-slate-500">{description}</p></div></div>;
 const LoadingState = ({ label }: { label: string }) => <div className="rounded-[2rem] border border-slate-200 bg-white p-10 text-center"><Loader2 className="mx-auto animate-spin text-blue-700" size={28} /><p className="mt-4 text-xs font-bold text-slate-600">{label}</p></div>;
 const EmptyState = ({ onBack }: { onBack: () => void }) => <div className="rounded-[2rem] border border-slate-200 bg-white p-8 text-center shadow-sm"><ShieldCheck className="mx-auto text-slate-400" size={36} /><h1 className="mt-4 text-xl font-black text-slate-900">ยังไม่เปิดรับคำขอ</h1><p className="mt-2 text-xs font-bold leading-relaxed text-slate-500">ขณะนี้ระบบยังไม่เปิดรับคำขอลงทะเบียน กรุณาติดต่อ Admin</p><button onClick={onBack} className="mt-6 min-h-11 rounded-xl bg-slate-900 px-5 text-xs font-black text-white">กลับหน้าหลัก</button></div>;
-const ResultView = ({ result, trackingUrl, emailNotice, onNew }: { result: SubmissionResult; trackingUrl: string; emailNotice: string; onNew: () => void }) => <div className="rounded-[2rem] border border-slate-200 bg-white p-6 text-center shadow-sm md:p-10"><CheckCircle2 className="mx-auto text-emerald-600" size={48} /><p className="mt-5 text-[10px] font-black uppercase tracking-[0.2em] text-emerald-700">Request Submitted</p><h1 className="mt-2 text-2xl font-black text-slate-900">ส่งคำขอเรียบร้อยแล้ว</h1><p className="mt-3 text-xs font-bold text-slate-500">เลขที่คำขอของคุณ</p><div className="mt-2 rounded-2xl bg-slate-900 px-5 py-4 text-xl font-black tracking-widest text-white">{result.request_no}</div>{emailNotice ? <div className="mt-5 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-left text-xs font-bold leading-relaxed text-amber-800">{emailNotice}</div> : <p className="mt-5 text-xs font-bold text-slate-600">ระบบได้ส่ง Email แจ้งรายละเอียดไปยัง Email ที่แจ้งไว้แล้ว</p>}<div className="mt-6 rounded-2xl border border-blue-200 bg-blue-50 p-4 text-left"><p className="text-[10px] font-black uppercase tracking-widest text-blue-700">ติดตามสถานะคำขอ</p><p className="mt-2 break-all text-[10px] font-bold text-blue-900">สามารถใช้ลิงก์นี้เพื่อติดตามสถานะได้</p><a href={trackingUrl} className="mt-3 inline-flex min-h-10 items-center gap-2 rounded-xl bg-blue-700 px-4 text-[10px] font-black text-white">ติดตามสถานะคำขอ <Search size={14} /></a></div><button onClick={onNew} className="mt-6 min-h-11 rounded-xl border border-slate-200 px-5 text-xs font-black text-slate-700">ส่งคำขอใหม่</button></div>;
+const ResultView = ({ result, trackingUrl, emailNotice, sending, onNew }: { result: SubmissionResult; trackingUrl: string; emailNotice: string; sending: boolean; onNew: () => void }) => <div className="rounded-[2rem] border border-slate-200 bg-white p-6 text-center shadow-sm md:p-10"><CheckCircle2 className="mx-auto text-emerald-600" size={48} /><p className="mt-5 text-[10px] font-black uppercase tracking-[0.2em] text-emerald-700">Request Submitted</p><h1 className="mt-2 text-2xl font-black text-slate-900">ส่งคำขอเรียบร้อยแล้ว</h1><p className="mt-3 text-xs font-bold text-slate-500">เลขที่คำขอของคุณ</p><div className="mt-2 rounded-2xl bg-slate-900 px-5 py-4 text-xl font-black tracking-widest text-white">{result.request_no}</div>{sending ? <p role="status" className="mt-5 text-xs font-bold text-slate-600">กำลังส่งอีเมลแจ้งผลการรับคำขอ</p> : emailNotice ? <div role="status" className="mt-5 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-left text-xs font-bold leading-relaxed text-amber-800">{emailNotice}</div> : <p role="status" className="mt-5 text-xs font-bold text-slate-600">ส่งอีเมลแจ้งผลการรับคำขอแล้ว</p>}<div className="mt-6 rounded-2xl border border-blue-200 bg-blue-50 p-4 text-left"><p className="text-[10px] font-black uppercase tracking-widest text-blue-700">ติดตามสถานะคำขอ</p><p className="mt-2 break-all text-[10px] font-bold text-blue-900">สามารถใช้ลิงก์นี้เพื่อติดตามสถานะได้</p><a href={trackingUrl} className="mt-3 inline-flex min-h-10 items-center gap-2 rounded-xl bg-blue-700 px-4 text-[10px] font-black text-white">ติดตามสถานะคำขอ <Search size={14} /></a></div><button onClick={onNew} disabled={sending} className="mt-6 min-h-11 disabled:opacity-50 rounded-xl border border-slate-200 px-5 text-xs font-black text-slate-700">ส่งคำขอใหม่</button></div>;
 const StatusView = ({ loading, data, error, editUrl, onBack }: { loading: boolean; data: any; error: string; editUrl: string; onBack: () => void }) => <div className="rounded-[2rem] border border-slate-200 bg-white p-6 shadow-sm md:p-10">{loading ? <LoadingState label="กำลังโหลดสถานะคำขอ" /> : error || !data ? <div className="text-center"><p className="text-sm font-black text-red-700">{error || 'ไม่พบข้อมูลคำขอ'}</p><button onClick={onBack} className="mt-6 min-h-11 rounded-xl bg-slate-900 px-5 text-xs font-black text-white">กลับหน้าลงทะเบียน</button></div> : <><div className="flex items-start justify-between gap-4"><div><p className="text-[10px] font-black uppercase tracking-widest text-blue-700">Request Status</p><h1 className="mt-2 text-2xl font-black text-slate-900">{data.request_no}</h1></div><span className="rounded-full bg-blue-100 px-3 py-1 text-[10px] font-black text-blue-700">{STATUS_LABELS[data.status] || data.status}</span></div><div className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-2"><Info label="บริษัท" value={data.company_name} /><Info label="สถานะบริษัท" value={data.company_resolution} /><Info label="วันที่ส่งคำขอ" value={data.submitted_at ? new Date(data.submitted_at).toLocaleString('th-TH') : '-'} /><Info label="ประเภท" value={(data.types || []).map((item: any) => TYPE_LABELS[item.type_code as UserType] || item.type_code).join(', ')} /></div>{data.admin_note && <div className="mt-5 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-xs font-bold text-amber-800"><strong>ข้อความจาก Admin:</strong><br />{data.admin_note}</div>}{data.rejection_reason && <div className="mt-5 rounded-2xl border border-red-200 bg-red-50 p-4 text-xs font-bold text-red-800"><strong>เหตุผล:</strong><br />{data.rejection_reason}</div>}{['NEED_MORE_INFO', 'REJECTED'].includes(data.status) && <a href={editUrl} className="mt-6 flex min-h-12 items-center justify-center gap-2 rounded-xl bg-purple-700 px-4 text-xs font-black text-white">{data.status === 'REJECTED' ? 'แก้ไขข้อมูลและส่งคำขอใหม่' : 'แก้ไขและส่งข้อมูลเพิ่มเติม'} <ChevronRight size={16} /></a>}<button onClick={onBack} className="mt-6 flex min-h-11 items-center gap-2 rounded-xl border border-slate-200 px-4 text-xs font-black text-slate-700"><ArrowLeft size={15} /> กลับหน้าลงทะเบียน</button></>}</div>;
 const Info = ({ label, value }: { label: string; value: string }) => <div className="rounded-xl bg-slate-50 p-4"><p className="text-[10px] font-black uppercase tracking-widest text-slate-500">{label}</p><p className="mt-1 text-sm font-black text-slate-900">{value || '-'}</p></div>;
 

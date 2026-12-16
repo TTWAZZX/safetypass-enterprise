@@ -11,6 +11,7 @@ import { useTranslation } from '../context/LanguageContext';
 import ExamSystem from './ExamSystem';
 import DigitalCard from './DigitalCard'; 
 import ExamHistory from './ExamHistory'; 
+import RefreshButton from './RefreshButton';
 import VendorSelect from './VendorSelect';
 import {
   BookOpen,
@@ -71,6 +72,25 @@ interface UserPanelProps {
   onUserUpdate: (user: User) => void;
 }
 
+async function getTrainingSnapshot(throwOnError = false) {
+  const [flags, programs] = await Promise.all([
+    mockApi.getPublicFeatureFlags({ throwOnError }),
+    mockApi.getMyTrainingPrograms(),
+  ]);
+  let status: SupplierOutsourceStatus | null | undefined = null;
+  if (flags.supplierOutsourceEnabled && programs.includes('SUPPLIER_OUTSOURCE')) {
+    try {
+      status = await mockApi.getMySupplierOutsourceStatus();
+    } catch (error) {
+      if (throwOnError) throw error;
+      // Supplier data can fail independently of the contractor program.
+      status = undefined;
+      console.error('Supplier and Outsource status error:', error);
+    }
+  }
+  return { flags, programs, status };
+}
+
 const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
   const { t, language } = useTranslation();
   const { showToast } = useToastContext();
@@ -82,6 +102,16 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
   const [showCard, setShowCard] = useState(false);
   const [cardType, setCardType] = useState<'INDUCTION' | 'WORK_PERMIT' | 'SUPPLIER_OUTSOURCE'>('INDUCTION');
   const [showHistory, setShowHistory] = useState(false);
+  const [loadingAccess, setLoadingAccess] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshVersion = useRef(0);
+  // onUserUpdate also sets the signed-in account. Ignore late writes after logout.
+  const mountedAccount = useRef<string | null>(user.id);
+  useEffect(() => {
+    mountedAccount.current = user.id;
+    return () => { mountedAccount.current = null; };
+  }, [user.id]);
+  const isCurrentAccount = () => mountedAccount.current === user.id;
   const [supplierOutsourceEnabled, setSupplierOutsourceEnabled] = useState(false);
   const [supplierStatus, setSupplierStatus] = useState<SupplierOutsourceStatus | null>(null);
   const [trainingPrograms, setTrainingPrograms] = useState<TrainingProgram[]>([]);
@@ -109,7 +139,9 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
   const manualDialogRef = useRef<HTMLDivElement>(null);
   const qrDialogRef = useRef<HTMLDivElement>(null);
   const dobDialogRef = useRef<HTMLDivElement>(null);
-  useDialogFocus(showSupplierEnrollment, supplierDialogRef, () => setShowSupplierEnrollment(false));
+  useDialogFocus(showSupplierEnrollment, supplierDialogRef, () => {
+    if (!supplierSaving) setShowSupplierEnrollment(false);
+  });
   useDialogFocus(Boolean(viewingManual), manualDialogRef, () => setViewingManual(null));
   useDialogFocus(showQRFullScreen, qrDialogRef, () => setShowQRFullScreen(false));
   useDialogFocus(showDobModal, dobDialogRef, () => undefined);
@@ -127,7 +159,7 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
 
   // ดึงรูปจาก LINE และบันทึกลง Database เมื่อผู้ใช้เลือกทำเองเท่านั้น
   const handleSyncLineProfile = async () => {
-    if (isBanned || isSyncingLine) return;
+    if (isBanned || isSyncingLine || isSaving || refreshing) return;
 
     const redirectUri = getLiffProfileSyncRedirectUri(window.location);
     if (!redirectUri) {
@@ -146,6 +178,7 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
         });
       }
       await liffInitPromiseRef.current;
+      if (!isCurrentAccount()) return;
 
       if (!liff.isLoggedIn()) {
         // ถ้าผู้ใช้เปิดผ่านเบราว์เซอร์ปกติ(Chrome/Safari) จะเด้งไปล็อกอิน LINE
@@ -156,6 +189,7 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
       const lineAccessToken = liff.getAccessToken();
       if (!lineAccessToken) throw new Error('LINE access token is missing');
       const newAvatarUrl = await mockApi.linkMyLineIdentity(lineAccessToken);
+      if (!isCurrentAccount()) return;
       if (newAvatarUrl) onUserUpdate({ ...user, avatar_url: newAvatarUrl });
       showToast(newAvatarUrl ? 'ซิงค์รูปโปรไฟล์จาก LINE สำเร็จ!' : 'เชื่อมบัญชี LINE สำเร็จ', 'success');
 
@@ -183,50 +217,91 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
     return () => bottomNav?.classList.remove('hidden');
   }, [activeStage, showCard, viewingManual, showHistory]);
 
-  // ดึงข้อมูล Work Permit
-  useEffect(() => {
-    const fetchPermit = async () => {
-        try {
-            const data = await mockApi.getActiveWorkPermit(user.id);
-            setActivePermit(data);
-        } catch (error) {
-            console.error("Error fetching permit:", error);
-        }
-    };
-    fetchPermit();
-  }, [user.id]);
+  const applyTrainingSnapshot = ({ flags, programs, status }: Awaited<ReturnType<typeof getTrainingSnapshot>>) => {
+    setSupplierOutsourceEnabled(flags.supplierOutsourceEnabled);
+    setTrainingPrograms(programs);
+    if (status !== undefined) setSupplierStatus(status);
+  };
 
   const loadSupplierStatus = async () => {
-    try {
-      const [flags, programs] = await Promise.all([
-        mockApi.getPublicFeatureFlags(),
-        mockApi.getMyTrainingPrograms(),
-      ]);
-      setSupplierOutsourceEnabled(flags.supplierOutsourceEnabled);
-      setTrainingPrograms(programs);
-      if (flags.supplierOutsourceEnabled && programs.includes('SUPPLIER_OUTSOURCE')) {
-        setSupplierStatus(await mockApi.getMySupplierOutsourceStatus());
-      } else {
-        setSupplierStatus(null);
-      }
-    } catch (error) {
-      console.error('Supplier and Outsource status error:', error);
-    }
+    const snapshot = await getTrainingSnapshot(true);
+    if (!isCurrentAccount()) return null;
+    applyTrainingSnapshot(snapshot);
+    return snapshot.status;
   };
 
   useEffect(() => {
-    loadSupplierStatus();
+    let active = true;
+    setLoadingAccess(true);
+    void Promise.allSettled([
+      mockApi.getActiveWorkPermit(user.id).then(permit => { if (active) setActivePermit(permit); }),
+      getTrainingSnapshot().then(snapshot => { if (active) applyTrainingSnapshot(snapshot); }),
+    ]).then(results => {
+      if (!active) return;
+      if (results.some(result => result.status === 'rejected')) {
+        showToast('โหลดสิทธิ์การอบรมไม่ครบ กรุณากดรีเฟรชอีกครั้ง', 'error');
+      }
+      setLoadingAccess(false);
+    });
+    return () => { active = false; };
   }, [user.id]);
 
-  useEffect(() => {
-    if (!supplierStatus) return;
-    setSupplierParticipantType(supplierStatus.participant_type);
-    setSupplierWorkType(supplierStatus.work_type);
-    setSupplierStartDate(supplierStatus.access_start_date || '');
-    setSupplierEndDate(supplierStatus.access_end_date || '');
-  }, [supplierStatus]);
+  // A response from the previous screen must never restore a signed-out session or overwrite a draft.
+  useEffect(() => () => { refreshVersion.current += 1; }, [user, activeStage, showSupplierEnrollment, showCard, showHistory]);
+
+  const refreshProfile = async () => {
+    if (refreshing || loadingAccess || isEditing || isSaving || isSyncingLine || showSupplierEnrollment || showDobModal) return;
+    const version = ++refreshVersion.current;
+    setRefreshing(true);
+    try {
+      const [profile, permit, training] = await Promise.all([
+        mockApi.getCurrentUser(),
+        mockApi.getActiveWorkPermit(user.id, { throwOnError: true }),
+        getTrainingSnapshot(true),
+      ]);
+      if (version !== refreshVersion.current) return;
+      if (profile.id !== user.id) throw new Error('Account changed');
+      onUserUpdate(profile);
+      setActivePermit(permit);
+      applyTrainingSnapshot(training);
+      setShowDobModal(!profile.date_of_birth);
+      if (showCard) {
+        const available = cardType === 'SUPPLIER_OUTSOURCE'
+          ? training.status?.expires_at && new Date(training.status.expires_at) > new Date()
+            && getSupplierAccessWindowState(training.status.access_start_date, training.status.access_end_date, getTodayIsoDate()) === 'ACTIVE'
+          : training.programs.includes('CONTRACTOR') && (cardType === 'WORK_PERMIT'
+            ? !!permit : profile.induction_expiry && new Date(profile.induction_expiry) > new Date());
+        if (profile.is_active === false || !profile.date_of_birth || !available) setShowCard(false);
+      }
+      showToast(language === 'th' ? 'อัปเดตข้อมูลและสิทธิ์การอบรมแล้ว' : 'Profile and training status updated', 'success');
+    } catch {
+      if (version === refreshVersion.current) {
+        showToast(language === 'th' ? 'รีเฟรชไม่สำเร็จ กำลังแสดงข้อมูลเดิม กรุณาลองอีกครั้ง' : 'Refresh failed. Showing previous data. Please try again.', 'error');
+      }
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const notifySupplierAccess = async () => {
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const accessToken = sessionData.session?.access_token;
+      if (!accessToken) throw new Error('Session unavailable');
+      const response = await fetch('/api/notify-admin-supplier-access', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!response.ok) throw new Error('LINE notification failed');
+      return true;
+    } catch (notificationError) {
+      console.error('Supplier and Outsource access notification error:', notificationError);
+      return false;
+    }
+  };
 
   const handleSupplierEnrollment = async () => {
+    if (supplierSaving) return;
     if (supplierStartDate && supplierEndDate && supplierEndDate < supplierStartDate) {
       showToast('วันที่สิ้นสุดต้องไม่น้อยกว่าวันที่เริ่มต้น', 'error');
       return;
@@ -253,22 +328,32 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
         accessStartDate: supplierStartDate || undefined,
         accessEndDate: supplierEndDate || undefined,
       });
-      let notificationSent = true;
+      if (!isCurrentAccount()) return;
+      const notification = notifySupplierAccess();
+      let refreshed = true;
       try {
-        const { data: sessionData } = await supabase.auth.getSession();
-        const accessToken = sessionData.session?.access_token;
-        if (!accessToken) throw new Error('Session unavailable');
-        const response = await fetch('/api/notify-admin-supplier-access', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${accessToken}` },
-        });
-        if (!response.ok) throw new Error('LINE notification failed');
-      } catch (notificationError) {
-        notificationSent = false;
-        console.error('Supplier and Outsource access notification error:', notificationError);
+        await loadSupplierStatus();
+      } catch {
+        if (!isCurrentAccount()) return;
+        refreshed = false;
+        // A successful access change revokes the old pass, even if the read fails.
+        if (!supplierStatus || accessChanged) {
+          setSupplierStatus({
+            participant_type: supplierParticipantType, work_type: supplierWorkType,
+            access_start_date: supplierStartDate || null, access_end_date: supplierEndDate || null,
+            expires_at: null, verification_token: null, passed_at: null,
+            last_status: null, last_score: null, total_questions: null, last_test_at: null,
+          });
+          setTrainingPrograms(current => current.includes('SUPPLIER_OUTSOURCE') ? current : [...current, 'SUPPLIER_OUTSOURCE']);
+        }
       }
-      await loadSupplierStatus();
       setShowSupplierEnrollment(false);
+      const notificationSent = await notification;
+      if (!isCurrentAccount()) return;
+      if (!refreshed) {
+        showToast('บันทึกสิทธิ์แล้ว แต่โหลดข้อมูลล่าสุดไม่สำเร็จ กรุณากดรีเฟรช', 'warning');
+        return;
+      }
       showToast(
         notificationSent
           ? (supplierStatus ? 'อัปเดตสิทธิ์และแจ้งแอดมินทาง LINE แล้ว' : 'เพิ่มสิทธิ์และแจ้งแอดมินทาง LINE แล้ว')
@@ -283,28 +368,35 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
   };
 
   const openSupplierEnrollment = () => {
+    if (supplierSaving || refreshing) return;
     const today = getTodayIsoDate();
     const selectedStartDate = supplierStatus?.access_start_date || today;
+    setSupplierParticipantType(supplierStatus?.participant_type ?? 'supplier');
+    setSupplierWorkType(supplierStatus?.work_type ?? 'Driver');
     setSupplierStartDate(selectedStartDate);
     setSupplierEndDate(supplierStatus?.access_end_date || addOneYearIsoDate(selectedStartDate));
     setShowSupplierEnrollment(true);
   };
 
-  // ✅ 2. ดึงรายชื่อบริษัททั้งหมดมาเก็บไว้ทำ Dropdown ตอนกด Edit
+  // Get current choices on each edit without replacing a draft while typing.
   useEffect(() => {
-    const fetchVendorsList = async () => {
-        try {
-          setVendorsList(await mockApi.getVendors());
-        } catch {
-          setVendorsList([]);
-        }
-    };
-    fetchVendorsList();
-  }, []);
+    if (!isEditing) return;
+    let active = true;
+    void mockApi.getVendors().then(vendors => {
+      if (active) setVendorsList(vendors);
+    }).catch(() => {
+      if (active) showToast('โหลดรายชื่อบริษัทไม่สำเร็จ กรุณาปิดและเปิดหน้าแก้ไขอีกครั้ง', 'error');
+    });
+    return () => { active = false; };
+  }, [isEditing]);
 
   // ซิงค์ข้อมูลตอนเปิดโหมดแก้ไข
   useEffect(() => {
     if (isEditing) {
+      setEditName(user.name);
+      setEditAge(user.age || '');
+      setEditDob(user.date_of_birth || '');
+      setEditNationality(user.nationality || 'ไทย (Thai)');
       setEditVendorId(user.vendor_id || '');
       const standardList = ['ไทย (Thai)', 'พม่า (Myanmar)', 'กัมพูชา (Cambodian)', 'ลาว (Lao)'];
       if (user.nationality && !standardList.includes(user.nationality)) {
@@ -313,7 +405,7 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
         setIsOtherNationality(false);
       }
     }
-  }, [isEditing, user.nationality, user.vendor_id]);
+  }, [isEditing]);
 
   const hasInduction = user.induction_expiry && new Date(user.induction_expiry) > new Date();
   const isNearExpiry = user.induction_expiry && (new Date(user.induction_expiry).getTime() - new Date().getTime()) / (1000 * 60 * 60 * 24) < 30;
@@ -362,8 +454,21 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
     }
   };
 
-  // ✅ 3.1 ฟังก์ชันบันทึกข้อมูล (รวมอัปเดต Vendor ID และ วันเกิด ลง Database)
+  // A failed follow-up read must never prompt the user to submit a saved edit twice.
+  const showSavedProfile = async (saved: User, message: string) => {
+    if (!isCurrentAccount()) return;
+    const profile = await mockApi.getCurrentUser().catch(() => null);
+    if (!isCurrentAccount() || (profile && profile.id !== user.id)) return;
+    const current = profile ?? saved;
+    onUserUpdate(current);
+    setShowDobModal(!current.date_of_birth);
+    setIsEditing(false);
+    if (profile) showToast(message, 'success');
+    else showToast('บันทึกแล้ว แต่โหลดข้อมูลล่าสุดไม่สำเร็จ กรุณากดรีเฟรช', 'warning');
+  };
+
   const handleUpdateProfile = async () => {
+    if (isSaving || isSyncingLine) return;
     if (!editName.trim()) return showToast('กรุณากรอกชื่อ-นามสกุล', 'error');
     setIsSaving(true);
     try {
@@ -382,21 +487,11 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
 
       if (error) throw error;
 
-      // หาชื่อบริษัทที่เพิ่งเลือกมาแสดงแบบ Real-time บน UI โดยไม่ต้องโหลดหน้าใหม่
       const selectedVendor = vendorsList.find(v => v.id === editVendorId);
-
-      onUserUpdate({ 
-        ...user, 
-        name: editName, 
-        age: Number(editAge), 
-        date_of_birth: editDob || null, // ✅ อัปเดต State ให้มีวันเกิด
-        nationality: editNationality,
-        vendor_id: editVendorId || null,
-        vendors: selectedVendor ?? (editVendorId === user.vendor_id ? user.vendors : null),
-      } as any); // ป้องกัน Error แดงใน TypeScript ถ้ายังไม่ได้แก้ไฟล์ types.ts
-
-      showToast('อัปเดตข้อมูลส่วนตัวเรียบร้อยแล้ว', 'success');
-      setIsEditing(false);
+      await showSavedProfile({
+        ...user, ...payload,
+        vendors: selectedVendor ?? (editVendorId === user.vendor_id ? user.vendors : undefined),
+      }, 'อัปเดตข้อมูลส่วนตัวเรียบร้อยแล้ว');
     } catch (err: any) {
       showToast('เกิดข้อผิดพลาด: ' + err.message, 'error');
     } finally {
@@ -406,6 +501,7 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
 
   // ✅ 3.2 ฟังก์ชันบันทึกข้อมูลสำหรับหน้าต่างบังคับกรอก (Gatekeeper Modal)
   const handleSaveDob = async () => {
+    if (isSavingDob) return;
     if (!dobInput) return showToast('กรุณาระบุวัน/เดือน/ปีเกิด', 'error');
     setIsSavingDob(true);
     try {
@@ -419,9 +515,7 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
       const { error } = await supabase.from('users').update(payload).eq('id', user.id);
       if (error) throw error;
       
-      onUserUpdate({ ...user, ...payload } as any);
-      setShowDobModal(false);
-      showToast('บันทึกข้อมูลสำเร็จ เข้าสู่ระบบพร้อมใช้งาน', 'success');
+      await showSavedProfile({ ...user, ...payload }, 'บันทึกข้อมูลสำเร็จ เข้าสู่ระบบพร้อมใช้งาน');
     } catch (err: any) {
       showToast('บันทึกไม่สำเร็จ: ' + err.message, 'error');
     } finally {
@@ -435,8 +529,7 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
     try {
       const { error } = await supabase.rpc('reset_my_induction');
       if (error) throw error;
-      onUserUpdate({ ...user, induction_expiry: null });
-      showToast('รีเซ็ตสถานะการอบรมแล้ว คุณสามารถเริ่มสอบใหม่ได้ทันที', 'success');
+      await showSavedProfile({ ...user, induction_expiry: null }, 'รีเซ็ตสถานะการอบรมแล้ว คุณสามารถเริ่มสอบใหม่ได้ทันที');
     } catch (err: any) {
       showToast('ไม่สามารถรีเซ็ตได้: ' + err.message, 'error');
     } finally {
@@ -444,8 +537,44 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
     }
   };
 
+  // submit_safety_exam commits history and any issued pass in one transaction.
+  // Read the affected record immediately, before the user opens the card.
+  const refreshExamResult = async (passed: boolean) => {
+    if (!isCurrentAccount()) return false;
+    try {
+      if (activeStage === 'SUPPLIER_OUTSOURCE') {
+        const status = await loadSupplierStatus();
+        return Boolean(passed && status?.verification_token && status.expires_at
+          && new Date(status.expires_at) > new Date()
+          && getSupplierAccessWindowState(status.access_start_date, status.access_end_date, getTodayIsoDate()) === 'ACTIVE');
+      }
+      if (!passed) return false;
+      if (activeStage === 'WORK_PERMIT') {
+        const permit = await mockApi.getActiveWorkPermit(user.id, { throwOnError: true });
+        if (!isCurrentAccount()) return false;
+        setActivePermit(permit);
+        return Boolean(permit?.verification_token);
+      }
+      const profile = await mockApi.getCurrentUser();
+      if (!isCurrentAccount() || profile.id !== user.id) return false;
+      onUserUpdate(profile);
+      setShowDobModal(!profile.date_of_birth);
+      if (profile.is_active === false) setActiveStage('IDLE');
+      return Boolean(profile.is_active !== false && profile.date_of_birth && profile.induction_verification_token
+        && profile.induction_expiry && new Date(profile.induction_expiry) > new Date());
+    } catch {
+      // A passed retake replaces the old permit. Never show its superseded QR.
+      if (passed && isCurrentAccount()) {
+        if (activeStage === 'WORK_PERMIT') setActivePermit(null);
+        if (activeStage === 'SUPPLIER_OUTSOURCE') setSupplierStatus(null);
+      }
+      return false;
+    }
+  };
+
   // ✅ Focus Mode Render: ซ่อนทุกอย่างเพื่อโชว์หน้าเฉพาะทาง
-  if (showCard) return <DigitalCard user={user} onBack={() => setShowCard(false)} type={cardType} permit={activePermit} supplierStatus={supplierStatus} />;
+  if (showCard) return <DigitalCard user={user} onBack={() => setShowCard(false)} type={cardType} permit={activePermit}
+    supplierStatus={supplierStatus} onRefresh={refreshProfile} refreshing={refreshing || loadingAccess} />;
   if (showHistory) return <ExamHistory userId={user.id} onBack={() => setShowHistory(false)} />;
   
   if (activeStage !== 'IDLE' && !isBanned) {
@@ -454,40 +583,12 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
         <ExamSystem
           type={activeStage === 'INDUCTION' ? ExamType.INDUCTION : activeStage === 'WORK_PERMIT' ? ExamType.WORK_PERMIT : ExamType.SUPPLIER_OUTSOURCE}
           user={user}
-          onComplete={(u) => {
-            onUserUpdate(u);
+          onSaved={refreshExamResult}
+          onComplete={() => {
+            setCardType(activeStage);
+            setShowCard(true);
             setActiveStage('IDLE');
             showToast('บันทึกผลการสอบเรียบร้อยแล้ว', 'success');
-            if (activeStage === 'INDUCTION') {
-                // Verify จาก DB ก่อนแสดงบัตร เพื่อป้องกันการแสดงบัตรจากข้อมูล client
-                setTimeout(async () => {
-                    const { data: freshUser } = await supabase
-                        .from('users')
-                        .select('induction_expiry,induction_verification_token')
-                        .eq('id', user.id)
-                        .single();
-                    if (freshUser?.induction_expiry) {
-                        onUserUpdate({ ...u, ...freshUser });
-                        setCardType('INDUCTION');
-                        setShowCard(true);
-                    }
-                }, 1000);
-            }
-            if (activeStage === 'WORK_PERMIT') {
-                setTimeout(async () => {
-                    const data = await mockApi.getActiveWorkPermit(user.id);
-                    setActivePermit(data);
-                    setCardType('WORK_PERMIT');
-                    setShowCard(true);
-                }, 1500);
-            }
-            if (activeStage === 'SUPPLIER_OUTSOURCE') {
-                setTimeout(async () => {
-                    await loadSupplierStatus();
-                    setCardType('SUPPLIER_OUTSOURCE');
-                    setShowCard(true);
-                }, 1000);
-            }
           }}
           onBack={() => setActiveStage('IDLE')}
         />
@@ -549,7 +650,7 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
                           {!isBanned && (
                               <button 
                                   onClick={handleSyncLineProfile} 
-                                  disabled={isSyncingLine}
+                                  disabled={isSyncingLine || refreshing || isSaving}
                                   aria-label="ซิงค์รูปโปรไฟล์จาก LINE"
                                   className="absolute inset-0 bg-slate-900/60 backdrop-blur-[2px] flex flex-col items-center justify-center text-white opacity-0 md:group-hover:opacity-100 transition-opacity duration-300"
                               >
@@ -563,7 +664,7 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
                       {!isBanned && (
                           <button 
                               onClick={handleSyncLineProfile}
-                              disabled={isSyncingLine}
+                              disabled={isSyncingLine || refreshing || isSaving}
                               aria-label="ซิงค์รูปโปรไฟล์จาก LINE"
                               className="absolute -top-2 -right-2 bg-[#06C755] text-white p-1.5 rounded-full shadow-lg border-2 border-white hover:scale-110 active:scale-95 transition-all z-30" 
                               title="ซิงค์รูปโปรไฟล์จาก LINE"
@@ -580,7 +681,7 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
 
               <div className="flex-1 w-full pt-4 md:pt-0 text-center md:text-left">
                   {isEditing ? (
-                    <div className="space-y-3 text-left">
+                    <fieldset disabled={isSaving} className="min-w-0 space-y-3 text-left">
                         <input className="text-lg font-bold text-slate-900 border-b-2 border-blue-500 outline-none w-full bg-slate-50 px-3 py-2 rounded-t-lg transition-all" value={editName} onChange={(e) => setEditName(e.target.value)} />
                         {/* ✅ เพิ่มช่องวันเกิดคู่กับอายุ */}
                         <div className="grid grid-cols-2 gap-3 mb-3">
@@ -642,7 +743,7 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
                                 className="mt-1"
                             />
                         </div>
-                    </div>
+                    </fieldset>
                   ) : (
                     <div className="w-full flex flex-col items-center md:items-start">
                         {/* 1. ชื่อและตำแหน่ง */}
@@ -715,13 +816,18 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
               <div className="flex gap-2 w-full md:w-auto mt-2 md:mt-0 justify-center">
                   {isEditing ? (
                     <div className="flex gap-2 w-full flex-col md:flex-row">
-                        <button onClick={handleUpdateProfile} disabled={isSaving} className="flex-1 w-full bg-emerald-700 text-white py-2.5 px-4 rounded-xl text-[10px] font-black uppercase flex items-center justify-center gap-2 shadow-lg active:scale-95 transition-all hover:bg-emerald-800">
+                        <button onClick={handleUpdateProfile} disabled={isSaving || isSyncingLine} className="flex-1 w-full bg-emerald-700 text-white py-2.5 px-4 rounded-xl text-[10px] font-black uppercase flex items-center justify-center gap-2 shadow-lg active:scale-95 transition-all hover:bg-emerald-800">
                           {isSaving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />} Save
                         </button>
-                        <button onClick={() => setIsEditing(false)} className="w-full md:w-auto px-4 py-2.5 bg-slate-100 text-slate-500 rounded-xl text-[10px] font-black uppercase hover:bg-slate-200">Cancel</button>
+                        <button onClick={() => setIsEditing(false)} disabled={isSaving} className="w-full md:w-auto px-4 py-2.5 bg-slate-100 text-slate-500 rounded-xl text-[10px] font-black uppercase hover:bg-slate-200">Cancel</button>
                     </div>
                   ) : (
-                    <button onClick={() => setIsEditing(true)} aria-label="แก้ไขข้อมูลส่วนตัว" className="p-3 bg-slate-50 text-slate-600 hover:text-blue-600 hover:bg-blue-50 rounded-xl transition-all active:scale-90 border border-transparent hover:border-blue-100"><Edit3 size={18} /></button>
+                    <div className="flex items-center gap-2 md:flex-col">
+                      <RefreshButton label={language === 'th' ? 'รีเฟรชข้อมูลและสิทธิ์การอบรม' : 'Refresh profile and training status'}
+                        text={language === 'th' ? 'รีเฟรช' : 'Refresh'} onRefresh={refreshProfile} busy={refreshing || loadingAccess}
+                        disabled={isSyncingLine || isSaving || supplierSaving || showSupplierEnrollment || showDobModal} />
+                      <button type="button" onClick={() => setIsEditing(true)} disabled={refreshing} aria-label="แก้ไขข้อมูลส่วนตัว" className="p-3 bg-slate-50 text-slate-600 hover:text-blue-600 hover:bg-blue-50 rounded-xl transition-all active:scale-90 border border-transparent hover:border-blue-100 disabled:opacity-50"><Edit3 size={18} /></button>
+                    </div>
                   )}
               </div>
           </div>
@@ -841,7 +947,7 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
                         สอบใหม่ / Retake
                       </button>
                     )}
-                    <button disabled={isBanned} onClick={openSupplierEnrollment} className="flex-1 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-[9px] font-black uppercase tracking-widest text-emerald-700 disabled:opacity-40">
+                    <button disabled={isBanned || supplierSaving || refreshing} onClick={openSupplierEnrollment} className="flex-1 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-[9px] font-black uppercase tracking-widest text-emerald-700 disabled:opacity-40">
                       {supplierStatus ? 'แก้ไขข้อมูล' : 'เพิ่มสิทธิ์'}
                     </button>
                   </div>
@@ -869,9 +975,9 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
                   <h3 id="supplier-enrollment-title" className="text-lg font-black uppercase text-slate-900">Supplier & Outsource</h3>
                   <p className="mt-1 text-[10px] font-bold text-slate-600">เพิ่มหรือแก้ไขประเภทผู้ใช้และลักษณะงาน</p>
                 </div>
-                <button onClick={() => setShowSupplierEnrollment(false)} aria-label="ปิดหน้าต่าง Supplier & Outsource" className="min-h-11 min-w-11 rounded-full bg-slate-100 p-2 text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500"><X size={18}/></button>
+                <button onClick={() => setShowSupplierEnrollment(false)} disabled={supplierSaving} aria-label="ปิดหน้าต่าง Supplier & Outsource" className="min-h-11 min-w-11 rounded-full bg-slate-100 p-2 text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500"><X size={18}/></button>
               </div>
-              <div className="space-y-3">
+              <fieldset disabled={supplierSaving} className="min-w-0 space-y-3">
                 <label className="block text-[9px] font-black uppercase tracking-widest text-slate-400">ประเภทผู้ใช้
                   <select value={supplierParticipantType} onChange={(e) => setSupplierParticipantType(e.target.value as SupplierOutsourceType)} className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs font-bold normal-case text-slate-700">
                     <option value="supplier">Supplier ส่งสินค้า/เข้าพื้นที่ชั่วคราว</option>
@@ -897,7 +1003,7 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
                 <button onClick={handleSupplierEnrollment} disabled={supplierSaving} className="mt-2 flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 py-4 text-[10px] font-black uppercase tracking-widest text-white disabled:opacity-50">
                   {supplierSaving ? <Loader2 size={16} className="animate-spin"/> : <Save size={16}/>} บันทึกสิทธิ์
                 </button>
-              </div>
+              </fieldset>
             </div>
           </div>
         )}
@@ -1024,7 +1130,7 @@ const UserPanel: React.FC<UserPanelProps> = ({ user, onUserUpdate }) => {
                  <input 
                    type="date" 
                    className="w-full border-2 border-slate-200 p-4 rounded-xl font-bold text-slate-700 outline-none focus:border-blue-500 transition-all shadow-inner mt-1"
-                   value={dobInput}
+                   value={dobInput} disabled={isSavingDob}
                    onChange={(e) => setDobInput(e.target.value)}
                    max={new Date().toISOString().split("T")[0]} 
                  />

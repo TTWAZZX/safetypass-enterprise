@@ -35,13 +35,15 @@ import {
 interface ExamSystemProps {
   type: ExamType;
   user: User;
-  onComplete: (user: User) => void;
+  onSaved: (passed: boolean) => Promise<boolean>;
+  onComplete: () => void;
   onBack: () => void;
 }
 
 const ExamSystem: React.FC<ExamSystemProps> = ({
   type,
   user,
+  onSaved,
   onComplete,
   onBack
 }) => {
@@ -61,7 +63,7 @@ const ExamSystem: React.FC<ExamSystemProps> = ({
   // ✅ เพิ่ม State สำหรับเกณฑ์คะแนนผ่าน (ดึงจากฐานข้อมูล)
   const [passThreshold, setPassThreshold] = useState<number>(80); 
   
-  const [updatedUserData, setUpdatedUserData] = useState<User | null>(null);
+  const [cardReady, setCardReady] = useState(false);
   const [notificationError, setNotificationError] = useState<string | null>(null);
   const [detailedResults, setDetailedResults] = useState<{question: Question, userAns: any, isCorrect: boolean}[]>([]);
 
@@ -245,11 +247,13 @@ const ExamSystem: React.FC<ExamSystemProps> = ({
         isCorrect: serverResult.perQuestion?.[q.id] ?? false,
       }));
       setDetailedResults(details);
+      setStep('RESULT');
+      localStorage.removeItem(STORAGE_KEY);
+      // The submission is committed. Check the issued card while LINE is
+      // notified, without turning a failed lookup into another submission.
+      const ready = onSaved(serverResult.passed).catch(() => false);
 
       if (serverResult.passed) {
-        const { data: { session } } = await supabase.auth.getSession();
-        if (!session?.access_token) throw new Error('No active session');
-
         const notificationEndpoint = type === ExamType.INDUCTION
           ? '/api/notify-induction'
           : type === ExamType.WORK_PERMIT
@@ -257,6 +261,8 @@ const ExamSystem: React.FC<ExamSystemProps> = ({
             : '/api/notify-supplier-outsource';
 
         try {
+          const { data: { session } } = await supabase.auth.getSession();
+          if (!session?.access_token) throw new Error('No active session');
           const notificationResponse = await fetch(notificationEndpoint, {
             method: 'POST',
             headers: {
@@ -281,19 +287,7 @@ const ExamSystem: React.FC<ExamSystemProps> = ({
         }
       }
 
-      if (serverResult.passed) {
-        const updatedUser = { ...user };
-        const now = new Date();
-        if (type === ExamType.INDUCTION) {
-          const nextYear = new Date(now);
-          nextYear.setFullYear(now.getFullYear() + 1);
-          updatedUser.induction_expiry = nextYear.toISOString();
-        }
-        setUpdatedUserData(updatedUser);
-      }
-
-      setStep('RESULT');
-      localStorage.removeItem(STORAGE_KEY);
+      setCardReady(await ready);
 
     } catch (err: any) {
       console.error("Submission Error:", err);
@@ -537,15 +531,23 @@ const ExamSystem: React.FC<ExamSystemProps> = ({
         )}
 
         {/* Action Button */}
+        {passed && !loading && !cardReady && (
+          <p role="alert" className="mb-4 rounded-xl bg-amber-50 p-4 text-sm font-bold text-amber-900">
+            บันทึกผลสอบแล้ว แต่ยังแสดงบัตรไม่ได้ กรุณากลับหน้าหลักแล้วกดรีเฟรช
+          </p>
+        )}
         {passed ? (
-            <button 
-                onClick={() => updatedUserData && onComplete(updatedUserData)} 
+            <button
+                disabled={loading}
+                onClick={cardReady ? onComplete : onBack}
                 className="w-full py-4 md:py-5 bg-emerald-600 text-white font-black rounded-2xl hover:bg-emerald-700 transition-all shadow-lg shadow-emerald-200 active:scale-95 flex items-center justify-center gap-2 uppercase text-[11px] md:text-xs tracking-widest"
             >
-                <BadgeCheck size={18} /> รับบัตรประจำตัว (Get Card)
+                {loading ? <><Loader2 size={18} className="animate-spin" /> กำลังตรวจสอบบัตร</>
+                  : cardReady ? <><BadgeCheck size={18} /> รับบัตรประจำตัว (Get Card)</> : 'กลับหน้าหลัก'}
             </button>
         ) : (
             <button
+                disabled={loading}
                 onClick={async () => {
                   // รีเฟรช passThreshold ใหม่จาก DB ทุกครั้งที่สอบซ้ำ
                   try {

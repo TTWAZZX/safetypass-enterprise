@@ -1,12 +1,13 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, Building2, CalendarDays, CheckCircle2, ChevronRight,
-  ClipboardList, Clock3, Loader2, Mail, Phone, RefreshCw, Search,
+  ClipboardList, Clock3, Loader2, Mail, Phone, Search,
   Send, ShieldCheck, Trash2, UserRound, X, XCircle,
 } from 'lucide-react';
 import { api } from '../services/supabaseApi';
 import { useToastContext } from './ToastProvider';
 import AsyncState from './AsyncState';
+import RefreshButton from './RefreshButton';
 import VendorSelect from './VendorSelect';
 import {
   ExternalRegistrationApplicationDetail,
@@ -56,17 +57,22 @@ const ACTION_LABELS: Record<ResolveAction, string> = {
   UNDER_REVIEW: 'บันทึกสถานะกำลังตรวจสอบและส่ง Email',
 };
 
-const ExternalRegistrationAdmin: React.FC = () => {
+const ExternalRegistrationAdmin: React.FC<{ onRefreshBadge: () => Promise<void> }> = ({ onRefreshBadge }) => {
   const { showToast } = useToastContext();
   const [applications, setApplications] = useState<ExternalRegistrationApplicationRow[]>([]);
   const [vendors, setVendors] = useState<Array<{ id: string; name: string; status: VendorStatus }>>([]);
   const [selected, setSelected] = useState<ExternalRegistrationApplicationDetail | null>(null);
-  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerId, setDrawerId] = useState<string | null>(null);
+  const drawerOpen = drawerId !== null;
+  const listRequest = useRef(0);
+  const listLoaded = useRef(false);
+  const detailRequest = useRef(0);
   const [confirmation, setConfirmation] = useState<ConfirmationRequest | null>(null);
   const [statusFilter, setStatusFilter] = useState<'' | ExternalRegistrationApplicationStatus>('');
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState('');
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [sendingEmail, setSendingEmail] = useState(false);
@@ -76,27 +82,64 @@ const ExternalRegistrationAdmin: React.FC = () => {
   const [adminNote, setAdminNote] = useState('');
   const [rejectionReason, setRejectionReason] = useState('');
 
-  const openApplication = async (id: string, reset = true) => {
-    setDrawerOpen(true);
+  const loadDetail = async (id: string, reset: boolean, savedStatus?: ResolveAction) => {
+    const request = ++detailRequest.current;
+    if (reset) setSelected(null);
     setDetailLoading(true);
+    setDetailError('');
     try {
       const detail = await api.getExternalRegistrationApplication(id);
+      if (request !== detailRequest.current) return;
+      if (detail?.application?.id !== id) throw new Error('ไม่พบคำขอนี้ในระบบ');
+      if (savedStatus && detail.application.status !== savedStatus) {
+        throw new Error('ข้อมูลที่โหลดมายังไม่ตรงกับผลที่บันทึก กรุณารีเฟรชรายละเอียดอีกครั้ง');
+      }
       setSelected(detail);
-      if (reset) {
+      // Refresh untouched fields while preserving edits made in this drawer.
+      const originalVendorId = selected?.vendor?.id || '';
+      const vendorUnchanged = vendorId === originalVendorId
+        && vendorChoice === (originalVendorId ? 'EXISTING' : 'NEW')
+        && newCompanyStatus === 'PENDING';
+      if (reset || vendorUnchanged) {
         setVendorId(detail.vendor?.id || '');
         setVendorChoice(detail.vendor?.id ? 'EXISTING' : 'NEW');
         setNewCompanyStatus('PENDING');
+      }
+      if (reset || adminNote === (selected?.application.admin_note || '')) {
         setAdminNote(detail.application.admin_note || '');
+      }
+      if (reset || rejectionReason === (selected?.application.rejection_reason || '')) {
         setRejectionReason(detail.application.rejection_reason || '');
       }
     } catch (err: any) {
-      showToast(err?.message || 'ไม่สามารถโหลดรายละเอียดคำขอได้', 'error');
+      if (request === detailRequest.current) setDetailError(err?.message || 'ไม่สามารถโหลดรายละเอียดคำขอได้');
     } finally {
-      setDetailLoading(false);
+      if (request === detailRequest.current) setDetailLoading(false);
     }
   };
 
-  const load = async () => {
+  const openApplication = (id: string) => {
+    if (drawerOpen) return;
+    setDrawerId(id);
+    void loadDetail(id, true);
+  };
+
+  const refreshDetail = () => {
+    if (drawerId && !detailLoading && !saving && !sendingEmail && !confirmation) {
+      void loadDetail(drawerId, !selected);
+    }
+  };
+
+  type RowChange = Pick<ExternalRegistrationApplicationRow, 'id' | 'status'> & Partial<ExternalRegistrationApplicationRow>;
+  const applyChange = (rows: ExternalRegistrationApplicationRow[], change: RowChange) => {
+    if (change.status === 'CANCELLED' || (statusFilter && statusFilter !== change.status)) {
+      return rows.filter(row => row.id !== change.id);
+    }
+    return rows.map(row => row.id === change.id ? { ...row, ...change } : row);
+  };
+
+  const load = async (change?: RowChange) => {
+    const request = ++listRequest.current;
     setLoading(true);
     setError('');
     try {
@@ -104,37 +147,41 @@ const ExternalRegistrationAdmin: React.FC = () => {
         api.getExternalRegistrationApplications({ status: statusFilter, search }),
         api.getExternalRegistrationVendors(),
       ]);
-      setApplications(rows);
+      if (request !== listRequest.current) return;
+      listLoaded.current = true;
+      setApplications(change ? applyChange(rows, change) : rows);
       setVendors(vendorRows);
-      if (selected && rows.some((row) => row.id === selected.application.id)) {
-        await openApplication(selected.application.id, false);
-      }
     } catch (err: any) {
-      setError(err?.message || 'ไม่สามารถโหลดรายการคำขอได้');
+      if (request === listRequest.current) setError(change
+        ? 'บันทึกแล้ว แต่โหลดรายการทั้งหมดไม่สำเร็จ กรุณารีเฟรชรายการอีกครั้ง'
+        : err?.message || 'ไม่สามารถโหลดรายการคำขอได้');
     } finally {
-      setLoading(false);
+      if (request === listRequest.current) setLoading(false);
     }
   };
 
   useEffect(() => { void load(); }, [statusFilter]);
+
+  const closeDrawer = () => {
+    if (saving || sendingEmail || confirmation) return;
+    ++detailRequest.current;
+    setDrawerId(null);
+    setSelected(null);
+  };
 
   useEffect(() => {
     if (!drawerOpen) return undefined;
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !confirmation) setDrawerOpen(false);
+      if (event.key === 'Escape') closeDrawer();
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => {
       document.body.style.overflow = previousOverflow;
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [drawerOpen, confirmation]);
-
-  const closeDrawer = () => {
-    if (!saving && !sendingEmail) setDrawerOpen(false);
-  };
+  }, [drawerOpen, confirmation, saving, sendingEmail]);
 
   const canReview = Boolean(selected && !['APPROVED', 'REJECTED', 'CANCELLED'].includes(selected.application.status));
   const vendorOptions = useMemo(() => vendors.filter((vendor) => vendor.status !== 'REJECTED'), [vendors]);
@@ -160,7 +207,8 @@ const ExternalRegistrationAdmin: React.FC = () => {
     if (!selected) return;
     setSaving(true);
     try {
-      const result = await api.resolveExternalRegistrationApplication({
+      const result: { application_id: string; vendor_id?: string; vendor_name?: string;
+        company_resolution?: ExternalRegistrationApplicationRow['company_resolution'] } = await api.resolveExternalRegistrationApplication({
         applicationId: selected.application.id,
         action,
         vendorId: action === 'APPROVED' && vendorChoice === 'EXISTING' ? vendorId : null,
@@ -168,6 +216,23 @@ const ExternalRegistrationAdmin: React.FC = () => {
         adminNote,
         rejectionReason,
       });
+      // The decision is committed before the independent email delivery finishes.
+      const change: RowChange = {
+        id: result.application_id, status: action, admin_note: adminNote.trim() || null,
+        rejection_reason: action === 'REJECTED' ? rejectionReason.trim() || null : null,
+      };
+      if (action === 'APPROVED') {
+        const vendor = vendorChoice === 'EXISTING' ? vendorOptions.find(item => item.id === vendorId) : null;
+        change.vendor_id = result.vendor_id || vendor?.id || null;
+        change.vendor_name = result.vendor_name || vendor?.name || selected.application.company_name_submitted;
+        if (result.company_resolution) change.company_resolution = result.company_resolution;
+        if (vendorChoice === 'NEW') {
+          void onRefreshBadge();
+        }
+      }
+      setSelected({ ...selected, application: { ...selected.application, ...change } });
+      setApplications(rows => applyChange(rows, change));
+      const reloadList = load(change);
       if (['APPROVED', 'REJECTED', 'UNDER_REVIEW', 'NEED_MORE_INFO'].includes(action)) {
         setSendingEmail(true);
         try {
@@ -183,8 +248,7 @@ const ExternalRegistrationAdmin: React.FC = () => {
           setSendingEmail(false);
         }
       }
-      await load();
-      await openApplication(result.application_id, true);
+      await Promise.all([reloadList, loadDetail(result.application_id, false, action)]);
     } catch (err: any) {
       showToast(err?.message || 'ไม่สามารถบันทึกผลคำขอได้', 'error');
     } finally {
@@ -198,7 +262,7 @@ const ExternalRegistrationAdmin: React.FC = () => {
     try {
       const result = await api.sendExternalRegistrationResultEmail(selected.application.id);
       showToast(result.sent > 0 ? 'ส่ง Email ซ้ำเรียบร้อยแล้ว' : 'ยังไม่มี Email ที่พร้อมส่งซ้ำ', result.sent > 0 ? 'success' : 'warning');
-      await openApplication(selected.application.id, false);
+      await loadDetail(selected.application.id, false);
     } catch (err: any) {
       showToast(err?.message || 'ส่ง Email ซ้ำไม่สำเร็จ', 'error');
     } finally {
@@ -211,11 +275,13 @@ const ExternalRegistrationAdmin: React.FC = () => {
     setSaving(true);
     try {
       await api.deleteExternalRegistrationApplication(selected.application.id, 'ลบโดย Admin ตามการจัดการคำขอ');
+      const change: RowChange = { id: selected.application.id, status: 'CANCELLED' };
+      setApplications(rows => applyChange(rows, change));
       showToast('ลบคำขอออกจากรายการแล้ว โดยเก็บประวัติไว้ในระบบ', 'success');
       setConfirmation(null);
-      setDrawerOpen(false);
+      setDrawerId(null);
       setSelected(null);
-      await load();
+      await load(change);
     } catch (err: any) {
       showToast(err?.message || 'ไม่สามารถลบคำขอได้', 'error');
     } finally {
@@ -232,18 +298,19 @@ const ExternalRegistrationAdmin: React.FC = () => {
     else await resolve(nextAction.action);
   };
 
-  if (loading && applications.length === 0) {
+  if (!drawerOpen && !listLoaded.current && loading && applications.length === 0) {
     return <AsyncState variant="loading" title="กำลังโหลดคำขอลงทะเบียน" description="กำลังตรวจสอบสิทธิ์และดึงข้อมูลสำหรับ Admin" />;
   }
-  if (error && applications.length === 0) {
+  if (!drawerOpen && !listLoaded.current && error && applications.length === 0) {
     return <AsyncState variant="error" title="โหลดรายการคำขอไม่สำเร็จ" description={error} onRetry={load} />;
   }
 
   return <div className="space-y-6 animate-in fade-in duration-500">
     <div className="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
       <div className="flex items-start gap-3"><div className="rounded-2xl bg-blue-700 p-3 text-white shadow-lg"><ClipboardList size={24} /></div><div><p className="text-[10px] font-black uppercase tracking-[0.2em] text-blue-700">External Registration</p><h2 className="mt-1 text-2xl font-black tracking-tight text-slate-900">คำขอลงทะเบียน Contractor Online / Supplier E-Pass</h2><p className="mt-1 text-xs font-bold text-slate-500">ตรวจสอบบริษัท จัดการสถานะ และแจ้งผลผู้สมัครในหน้าต่างเดียว</p></div></div>
-      <button onClick={load} disabled={loading} className="flex min-h-11 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-[10px] font-black text-slate-700 shadow-sm"><RefreshCw size={15} className={loading ? 'animate-spin' : ''} /> รีเฟรชรายการ</button>
+      <RefreshButton label="รีเฟรชรายการคำขอลงทะเบียน" text="รีเฟรชรายการ" onRefresh={load} busy={loading} disabled={drawerOpen} />
     </div>
+    {error && <p role="alert" className="text-sm font-semibold text-red-800">{error}</p>}
 
     <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
       {FILTER_STATUSES.map((status) => <button key={status || 'ALL'} onClick={() => setStatusFilter(status)} aria-pressed={statusFilter === status} className={`rounded-2xl border p-4 text-left transition ${statusFilter === status ? 'border-blue-500 bg-blue-50 ring-2 ring-blue-500/10' : 'border-slate-200 bg-white hover:border-blue-200 hover:bg-blue-50/30'}`}><p className="text-[9px] font-black uppercase tracking-widest text-slate-500">{status ? STATUS_LABELS[status] : 'ทั้งหมด'}</p><p className="mt-1 text-xl font-black text-slate-900">{status ? applications.filter((item) => item.status === status).length : applications.length}</p><p className="mt-1 text-[9px] font-bold text-slate-400">คลิกเพื่อกรอง</p></button>)}
@@ -254,7 +321,48 @@ const ExternalRegistrationAdmin: React.FC = () => {
       <div className="mt-5 grid grid-cols-1 gap-3 lg:grid-cols-2">{applications.map((application) => <RequestCard key={application.id} application={application} selected={selected?.application.id === application.id && drawerOpen} onOpen={() => { void openApplication(application.id); }} />)}{applications.length === 0 && <div className="rounded-2xl border border-dashed border-slate-300 p-10 text-center lg:col-span-2"><ClipboardList className="mx-auto text-slate-300" size={32} /><p className="mt-3 text-xs font-bold text-slate-500">ไม่พบคำขอตามเงื่อนไข</p><p className="mt-1 text-[10px] font-bold text-slate-400">ลองเปลี่ยนตัวกรองหรือคำค้นหา</p></div>}</div>
     </section>
 
-    {drawerOpen && <div className="fixed inset-0 z-[140] flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-sm md:p-8" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeDrawer(); }}><aside className="flex h-[88vh] max-h-[900px] w-full max-w-3xl flex-col overflow-hidden rounded-[2rem] border border-slate-200 bg-white shadow-2xl ring-1 ring-black/10" role="dialog" aria-modal="true" aria-labelledby="external-request-dialog-title"><div className="flex shrink-0 items-start justify-between gap-4 border-b border-slate-200 bg-white px-5 py-4 md:px-7"><div><p className="text-[10px] font-black uppercase tracking-[0.2em] text-blue-700">ตรวจสอบคำขอ</p><h2 id="external-request-dialog-title" className="mt-1 text-lg font-black text-slate-900">รายละเอียดคำขอ</h2><p className="mt-1 text-[10px] font-bold text-slate-500">ตรวจสอบข้อมูลและดำเนินการในหน้าต่างนี้</p></div><button type="button" onClick={closeDrawer} disabled={saving || sendingEmail} aria-label="ปิดรายละเอียดคำขอ" className="flex min-h-11 min-w-11 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 disabled:opacity-50"><X size={20} /></button></div><div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">{detailLoading || !selected ? <div className="flex min-h-80 items-center justify-center gap-2 text-xs font-bold text-slate-500"><Loader2 size={18} className="animate-spin" /> กำลังโหลดรายละเอียดคำขอ</div> : <DetailPanel detail={selected} canReview={canReview} vendors={vendorOptions} vendorChoice={vendorChoice} setVendorChoice={setVendorChoice} vendorId={vendorId} setVendorId={setVendorId} newCompanyStatus={newCompanyStatus} setNewCompanyStatus={setNewCompanyStatus} adminNote={adminNote} setAdminNote={setAdminNote} rejectionReason={rejectionReason} setRejectionReason={setRejectionReason} saving={saving || sendingEmail} onRequestResolve={requestResolve} onRequestRetryEmail={() => setConfirmation({ kind: 'RETRY_EMAIL' })} onRequestDelete={() => setConfirmation({ kind: 'DELETE' })} />}</div></aside></div>}
+    {drawerOpen && (
+      <div className="fixed inset-0 z-[140] flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-sm md:p-8"
+        role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeDrawer(); }}>
+        <aside className="flex h-[88vh] max-h-[900px] w-full max-w-3xl flex-col overflow-hidden rounded-[2rem] border border-slate-200 bg-white shadow-2xl ring-1 ring-black/10"
+          role="dialog" aria-modal="true" aria-labelledby="external-request-dialog-title">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-5 py-4 md:px-7">
+            <div>
+              <p className="text-[10px] font-black uppercase tracking-[0.2em] text-blue-700">ตรวจสอบคำขอ</p>
+              <h2 id="external-request-dialog-title" className="mt-1 text-lg font-black text-slate-900">รายละเอียดคำขอ</h2>
+              <p className="mt-1 hidden text-[10px] font-bold text-slate-500 sm:block">ตรวจสอบข้อมูลและดำเนินการในหน้าต่างนี้</p>
+            </div>
+            <div className="ml-auto flex items-center gap-2">
+              <RefreshButton label="รีเฟรชรายละเอียดคำขอ" onRefresh={refreshDetail} busy={detailLoading}
+                disabled={saving || sendingEmail || Boolean(confirmation)} />
+              <button type="button" onClick={closeDrawer} disabled={saving || sendingEmail} aria-label="ปิดรายละเอียดคำขอ"
+                className="flex min-h-11 min-w-11 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 disabled:opacity-50">
+                <X size={20} />
+              </button>
+            </div>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain" aria-busy={detailLoading}>
+            {detailError && !selected ? (
+              <AsyncState variant="error" title="โหลดรายละเอียดคำขอไม่สำเร็จ" description={detailError} onRetry={refreshDetail} />
+            ) : !selected ? (
+              <AsyncState variant="loading" title="กำลังโหลดรายละเอียดคำขอ" />
+            ) : (
+              <fieldset className="min-w-0" disabled={detailLoading || saving || sendingEmail || Boolean(detailError)}>
+                {detailError && <p role="alert" className="m-4 rounded-xl bg-amber-50 p-3 text-sm text-amber-900">
+                  ยังโหลดรายละเอียดล่าสุดไม่ได้ กรุณากดรีเฟรชรายละเอียดคำขออีกครั้ง
+                </p>}
+                <DetailPanel detail={selected} canReview={canReview} vendors={vendorOptions}
+                  vendorChoice={vendorChoice} setVendorChoice={setVendorChoice} vendorId={vendorId} setVendorId={setVendorId}
+                  newCompanyStatus={newCompanyStatus} setNewCompanyStatus={setNewCompanyStatus}
+                  adminNote={adminNote} setAdminNote={setAdminNote} rejectionReason={rejectionReason} setRejectionReason={setRejectionReason}
+                  saving={saving || sendingEmail || detailLoading} onRequestResolve={requestResolve}
+                  onRequestRetryEmail={() => setConfirmation({ kind: 'RETRY_EMAIL' })} onRequestDelete={() => setConfirmation({ kind: 'DELETE' })} />
+              </fieldset>
+            )}
+          </div>
+        </aside>
+      </div>
+    )}
     {confirmation && selected && <ConfirmationDialog request={confirmation} application={selected.application} vendorChoice={vendorChoice} vendorName={vendorOptions.find((vendor) => vendor.id === vendorId)?.name || ''} newCompanyStatus={newCompanyStatus} rejectionReason={rejectionReason} saving={saving || sendingEmail} onCancel={() => setConfirmation(null)} onConfirm={confirmAction} />}
   </div>;
 };
@@ -296,7 +404,7 @@ const DetailPanel = (props: {
     </div> : <label className="block text-[10px] font-black text-slate-600">สถานะบริษัทใหม่<select value={props.newCompanyStatus} onChange={(e) => props.setNewCompanyStatus(e.target.value as 'PENDING' | 'APPROVED')} className="mt-2 min-h-11 w-full rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 outline-none focus:border-blue-500"><option value="PENDING">PENDING — รอตรวจสอบบริษัท</option><option value="APPROVED">APPROVED — ยืนยันบริษัทแล้ว</option></select></label>}<label className="block text-[10px] font-black text-slate-600">หมายเหตุ Admin<textarea value={props.adminNote} onChange={(e) => props.setAdminNote(e.target.value)} rows={3} className="mt-2 w-full rounded-xl border border-slate-200 bg-white p-3 text-xs font-bold text-slate-700 outline-none focus:border-blue-500" placeholder="พิมพ์หมายเหตุหรือข้อมูลที่ต้องการแจ้งผู้สมัคร" /></label><label className="block text-[10px] font-black text-slate-600">เหตุผลกรณีไม่อนุมัติ<textarea value={props.rejectionReason} onChange={(e) => props.setRejectionReason(e.target.value)} rows={3} className="mt-2 w-full rounded-xl border border-slate-200 bg-white p-3 text-xs font-bold text-slate-700 outline-none focus:border-red-500" placeholder="ต้องกรอกเมื่อเลือกไม่อนุมัติ" /></label><div className="grid grid-cols-1 gap-2 sm:grid-cols-2"><ActionButton variant="neutral" onClick={() => props.onRequestResolve('UNDER_REVIEW')} disabled={props.saving}>บันทึกกำลังตรวจสอบ</ActionButton><ActionButton variant="purple" onClick={() => props.onRequestResolve('NEED_MORE_INFO')} disabled={props.saving}>ขอข้อมูลเพิ่มเติม</ActionButton><ActionButton variant="danger" icon={<XCircle size={15} />} onClick={() => props.onRequestResolve('REJECTED')} disabled={props.saving}>ไม่อนุมัติและส่ง Email</ActionButton><ActionButton variant="success" icon={<CheckCircle2 size={15} />} onClick={() => props.onRequestResolve('APPROVED')} disabled={props.saving}>อนุมัติและส่ง Email</ActionButton></div><p className="text-center text-[9px] font-bold text-slate-500">ระบบจะแสดงหน้าต่างยืนยันก่อนบันทึกผลทุกครั้ง</p></section> : <section className="rounded-2xl border border-slate-200 bg-slate-50 p-4"><div className="flex items-start gap-3"><CheckCircle2 size={18} className={application.status === 'APPROVED' ? 'text-emerald-600' : 'text-red-600'} /><div><p className="text-sm font-black text-slate-700">คำขอนี้ดำเนินการแล้ว</p><p className="mt-1 text-[10px] font-bold leading-relaxed text-slate-500">ระบบบันทึกผลและประวัติเรียบร้อยแล้ว หากผู้สมัครไม่ได้รับ Email สามารถส่งซ้ำได้</p></div></div><button type="button" onClick={props.onRequestRetryEmail} disabled={props.saving} className="mt-4 flex min-h-11 w-full items-center justify-center gap-2 rounded-xl border border-blue-200 bg-white px-3 text-[10px] font-black text-blue-700 hover:bg-blue-50 disabled:opacity-50"><Send size={14} /> ส่ง Email ผลลัพธ์ซ้ำ</button></section>}
 
     <section><SectionHeading icon={<Clock3 size={15} />} title="ประวัติการดำเนินการ" /><div className="mt-3 space-y-2">{detail.history.map((item, index) => <div key={`${item.created_at}-${index}`} className="flex gap-3 rounded-xl border border-slate-100 bg-white p-3"><div className="mt-0.5 text-blue-600"><Clock3 size={14} /></div><div className="min-w-0"><p className="text-[10px] font-black text-slate-800">{STATUS_LABELS[item.to_status as ExternalRegistrationApplicationStatus] || item.to_status}</p><p className="mt-1 text-[10px] font-bold text-slate-500">{new Date(item.created_at).toLocaleString('th-TH')}{item.note ? ` · ${item.note}` : ''}</p></div></div>)}{detail.history.length === 0 && <p className="rounded-xl border border-dashed border-slate-200 p-4 text-center text-xs font-bold text-slate-400">ยังไม่มีประวัติ</p>}</div></section>
-    {application.status === 'APPROVED' && <div className="flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-[10px] font-bold leading-relaxed text-emerald-800"><CheckCircle2 size={15} className="mt-0.5 shrink-0" />คำขออนุมัติแล้ว ระบบส่ง Email ผลการอนุมัติจาก safetytsh@gmail.com ไปยังผู้สมัครแล้ว</div>}
+    {application.status === 'APPROVED' && <div className="flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-[10px] font-bold leading-relaxed text-emerald-800"><CheckCircle2 size={15} className="mt-0.5 shrink-0" />คำขออนุมัติแล้ว</div>}
     {application.status === 'REJECTED' && <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 p-3 text-[10px] font-bold leading-relaxed text-red-800"><AlertTriangle size={15} className="mt-0.5 shrink-0" />เหตุผลที่ไม่อนุมัติ: {application.rejection_reason || '-'}</div>}
     {application.status !== 'CANCELLED' && <button type="button" onClick={props.onRequestDelete} disabled={props.saving} className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 text-xs font-black text-red-700 hover:bg-red-100 disabled:opacity-50"><Trash2 size={15} /> ลบคำขอนี้</button>}
   </div>;

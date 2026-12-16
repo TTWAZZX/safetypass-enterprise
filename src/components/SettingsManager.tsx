@@ -17,6 +17,16 @@ import {
 } from 'lucide-react';
 import AsyncState from './AsyncState';
 import ExternalRegistrationEmailSettings from './ExternalRegistrationEmailSettings';
+import RefreshButton from './RefreshButton';
+
+const settingsFrom = (config: Record<string, string>) => ({
+  inductionScore: Number(config.PASSING_SCORE_INDUCTION || 80),
+  permitScore: Number(config.PASSING_SCORE_WORK_PERMIT || 80),
+  supplierScore: Number(config.PASSING_SCORE_SUPPLIER_OUTSOURCE || 80),
+  supplierValidityDays: Number(config.SUPPLIER_OUTSOURCE_VALIDITY_DAYS || 365),
+  manualUrl: config.manual_url || '',
+  supportUrl: config.support_url || '',
+});
 
 const SettingsManager: React.FC = () => {
   const { showToast } = useToastContext();
@@ -29,40 +39,28 @@ const SettingsManager: React.FC = () => {
   const [loadError, setLoadError] = useState('');
   const [saving, setSaving] = useState(false);
   
-  // States: Scores
-  const [inductionScore, setInductionScore] = useState<number>(80);
-  const [permitScore, setPermitScore] = useState<number>(80);
-  const [supplierScore, setSupplierScore] = useState<number>(80);
-  const [supplierValidityDays, setSupplierValidityDays] = useState<number>(365);
-
-  // ✅ States: Support Links (ใหม่)
-  const [manualUrl, setManualUrl] = useState<string>('');
-  const [supportUrl, setSupportUrl] = useState<string>('');
+  const [draft, setDraft] = useState(() => settingsFrom({}));
+  const [saved, setSaved] = useState<typeof draft | null>(null);
+  const { inductionScore, permitScore, supplierScore, supplierValidityDays, manualUrl, supportUrl } = draft;
+  const refreshHintId = React.useId();
 
   // Load Settings
   useEffect(() => {
     loadConfig();
   }, []);
 
-  const loadConfig = async () => {
+  const loadConfig = async (source: 'open' | 'manual' | 'save' = 'open') => {
     setLoading(true);
     setLoadError('');
     try {
-      const config = await api.getSystemSettings();
-      // ดึงค่าคะแนนเดิมมาใส่ State (ถ้าไม่มีให้ใช้ 80)
-      if (config['PASSING_SCORE_INDUCTION']) setInductionScore(Number(config['PASSING_SCORE_INDUCTION']));
-      if (config['PASSING_SCORE_WORK_PERMIT']) setPermitScore(Number(config['PASSING_SCORE_WORK_PERMIT']));
-      if (config['PASSING_SCORE_SUPPLIER_OUTSOURCE']) setSupplierScore(Number(config['PASSING_SCORE_SUPPLIER_OUTSOURCE']));
-      if (config['SUPPLIER_OUTSOURCE_VALIDITY_DAYS']) setSupplierValidityDays(Number(config['SUPPLIER_OUTSOURCE_VALIDITY_DAYS']));
-      
-      // ✅ ดึงค่าลิงก์มาใส่ State (ถ้าไม่มีให้ว่างไว้)
-      if (config['manual_url']) setManualUrl(config['manual_url']);
-      if (config['support_url']) setSupportUrl(config['support_url']);
-
+      const config = settingsFrom(await api.getSystemSettings());
+      setDraft(config);
+      setSaved(config);
+      if (source === 'manual') showToast('รีเฟรชการตั้งค่าระบบแล้ว', 'success');
     } catch (err: any) {
       console.error(err);
       setLoadError(err?.message || 'ไม่สามารถโหลดการตั้งค่าระบบได้');
-      showToast('ไม่สามารถโหลดค่า Config ได้ (Failed to load config)', 'error');
+      if (source !== 'save') showToast('โหลดการตั้งค่าระบบไม่สำเร็จ', 'error');
     } finally {
       setLoading(false);
     }
@@ -72,19 +70,28 @@ const SettingsManager: React.FC = () => {
   const handleSaveConfig = async () => {
     setSaving(true);
     try {
-      await Promise.all([
-        // บันทึกคะแนนผ่าน
-        api.updateSystemSetting('PASSING_SCORE_INDUCTION', inductionScore),
-        api.updateSystemSetting('PASSING_SCORE_WORK_PERMIT', permitScore),
-        api.updateSystemSetting('PASSING_SCORE_SUPPLIER_OUTSOURCE', supplierScore),
-        api.updateSystemSetting('SUPPLIER_OUTSOURCE_VALIDITY_DAYS', supplierValidityDays),
-        // ✅ บันทึกลิงก์
-        api.updateSystemSetting('manual_url', manualUrl),
-        api.updateSystemSetting('support_url', supportUrl)
-      ]);
+      const fields = [
+        ['inductionScore', 'PASSING_SCORE_INDUCTION'],
+        ['permitScore', 'PASSING_SCORE_WORK_PERMIT'],
+        ['supplierScore', 'PASSING_SCORE_SUPPLIER_OUTSOURCE'],
+        ['supplierValidityDays', 'SUPPLIER_OUTSOURCE_VALIDITY_DAYS'],
+        ['manualUrl', 'manual_url'],
+        ['supportUrl', 'support_url'],
+      ] as const;
+      const writes = await Promise.allSettled(fields.map(([key, setting]) => api.updateSystemSetting(setting, draft[key])));
+      const successful = fields.filter((_, index) => writes[index].status === 'fulfilled');
+      if (successful.length !== fields.length) {
+        // Each setting commits separately. Retain the unsaved inputs so a
+        // failed field can be corrected without undoing successful writes.
+        const patch = Object.fromEntries(successful.map(([key]) => [key, draft[key]]));
+        setSaved(previous => previous && { ...previous, ...patch });
+        showToast(`บันทึกได้ ${successful.length} จาก ${fields.length} รายการ เก็บค่าที่แก้ไขไว้ให้แล้ว กรุณาลองบันทึกอีกครั้ง`, 'error');
+        return;
+      }
 
+      setSaved(draft);
       showToast('บันทึกการตั้งค่าระบบเรียบร้อยแล้ว (Settings saved successfully)', 'success');
-      await loadConfig(); // Reload เพื่อความชัวร์
+      await loadConfig('save');
     } catch (err: any) {
       console.error(err);
       showToast('บันทึกไม่สำเร็จ (Save failed): ' + err.message, 'error');
@@ -99,6 +106,7 @@ const SettingsManager: React.FC = () => {
       setUploading(type);
       const file = event.target.files?.[0];
       if (!file) return;
+      event.target.value = '';
 
       if (file.type !== 'application/pdf') {
         return showToast('กรุณาอัปโหลดไฟล์ PDF เท่านั้น (Please upload PDF file only)', 'error');
@@ -118,8 +126,9 @@ const SettingsManager: React.FC = () => {
     }
   };
 
-  if (loading) return <AsyncState variant="loading" title="กำลังโหลดการตั้งค่าระบบ" />;
-  if (loadError) return <AsyncState variant="error" title="โหลดการตั้งค่าไม่สำเร็จ" description={loadError} onRetry={loadConfig} />;
+  if (!saved && loading) return <AsyncState variant="loading" title="กำลังโหลดการตั้งค่าระบบ" />;
+  if (!saved) return <AsyncState variant="error" title="โหลดการตั้งค่าไม่สำเร็จ" description={loadError} onRetry={loadConfig} />;
+  const dirty = (Object.keys(draft) as (keyof typeof draft)[]).some(key => !Object.is(draft[key], saved[key]));
 
   return (
     <div className="space-y-6 animate-in fade-in duration-500 max-w-4xl mx-auto pb-10 px-4 md:px-0">
@@ -129,14 +138,25 @@ const SettingsManager: React.FC = () => {
         <div className="p-3 bg-slate-900 text-white rounded-2xl shadow-lg shrink-0">
            <ServerCog size={24} />
         </div>
-        <div>
+        <div className="min-w-0">
            <h2 className="text-xl md:text-2xl font-black text-slate-900 uppercase tracking-tight">System Configuration</h2>
            <p className="text-[10px] md:text-xs font-bold text-slate-600 uppercase tracking-widest mt-1">ตั้งค่าระบบและเกณฑ์การทดสอบ (Global Parameters)</p>
+           {dirty && <p id={refreshHintId} role="status" className="mt-2 text-xs font-semibold text-amber-900">
+             มีการแก้ไขที่ยังไม่ได้บันทึก กรุณาบันทึกหรือแก้กลับเป็นค่าเดิมก่อนรีเฟรช
+           </p>}
+        </div>
+        <div className="shrink-0 sm:ml-auto">
+          <RefreshButton label="รีเฟรชการตั้งค่าระบบ" onRefresh={() => loadConfig('manual')}
+            busy={loading} disabled={saving || dirty} describedBy={dirty ? refreshHintId : undefined} />
         </div>
       </div>
+      {loadError && <p role="alert" className="rounded-xl bg-red-50 p-3 text-sm text-red-800">
+        โหลดข้อมูลล่าสุดไม่สำเร็จ ยังแสดงค่าที่มีอยู่ กรุณารีเฟรชอีกครั้ง
+      </p>}
 
       {/* ⚙️ Threshold Settings */}
-      <div className="bg-white rounded-[2rem] md:rounded-[2.5rem] border border-slate-200 shadow-sm overflow-hidden relative">
+      <fieldset disabled={loading || saving} aria-label="เกณฑ์การทดสอบและลิงก์ช่วยเหลือ"
+        className="min-w-0 bg-white rounded-[2rem] md:rounded-[2.5rem] border border-slate-200 shadow-sm overflow-hidden relative">
          <div className="absolute top-0 left-0 w-full h-1.5 bg-gradient-to-r from-blue-500 via-purple-500 to-emerald-500" />
          
          <div className="p-5 md:p-8 pb-4">
@@ -168,7 +188,7 @@ const SettingsManager: React.FC = () => {
                             min="0" max="100" step="5"
                             value={inductionScore}
                             aria-label="เกณฑ์ผ่าน Induction"
-                            onChange={(e) => setInductionScore(Number(e.target.value))}
+                            onChange={(e) => setDraft({ ...draft, inductionScore: Number(e.target.value) })}
                             className="flex-1 h-2 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-blue-600"
                         />
                         <div className="w-14 h-14 md:w-16 md:h-16 shrink-0 bg-white rounded-2xl border-2 border-blue-100 flex items-center justify-center text-lg md:text-xl font-black text-slate-800 shadow-sm group-hover:scale-110 transition-transform">
@@ -194,7 +214,7 @@ const SettingsManager: React.FC = () => {
                             min="0" max="100" step="5"
                             value={permitScore}
                             aria-label="เกณฑ์ผ่าน Work Permit"
-                            onChange={(e) => setPermitScore(Number(e.target.value))}
+                            onChange={(e) => setDraft({ ...draft, permitScore: Number(e.target.value) })}
                             className="flex-1 h-2 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-purple-600"
                         />
                         <div className="w-14 h-14 md:w-16 md:h-16 shrink-0 bg-white rounded-2xl border-2 border-purple-100 flex items-center justify-center text-lg md:text-xl font-black text-slate-800 shadow-sm group-hover:scale-110 transition-transform">
@@ -208,11 +228,11 @@ const SettingsManager: React.FC = () => {
                         <span className="shrink-0 px-3 py-1 rounded-full text-[9px] font-black border bg-emerald-100 text-emerald-800 border-emerald-200">PROGRAM</span>
                     </div>
                     <div className="flex items-center gap-3 md:gap-4">
-                        <input type="range" aria-label="เกณฑ์ผ่าน Supplier & Outsource" min="0" max="100" step="5" value={supplierScore} onChange={(e) => setSupplierScore(Number(e.target.value))} className="flex-1 h-2 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-emerald-600" />
+                        <input type="range" aria-label="เกณฑ์ผ่าน Supplier & Outsource" min="0" max="100" step="5" value={supplierScore} onChange={(e) => setDraft({ ...draft, supplierScore: Number(e.target.value) })} className="flex-1 h-2 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-emerald-600" />
                         <div className="w-14 h-14 md:w-16 md:h-16 shrink-0 bg-white rounded-2xl border-2 border-emerald-100 flex items-center justify-center text-lg md:text-xl font-black text-slate-800 shadow-sm">{supplierScore}%</div>
                     </div>
                     <label className="mt-4 block text-[9px] font-black uppercase tracking-widest text-slate-600">อายุบัตร (วัน)
-                      <input type="number" min="1" max="3650" value={supplierValidityDays} onChange={(e) => setSupplierValidityDays(Number(e.target.value))} className="mt-1 w-full rounded-xl border border-slate-200 bg-white p-3 text-xs font-bold text-slate-700" />
+                      <input type="number" min="1" max="3650" value={supplierValidityDays} onChange={(e) => setDraft({ ...draft, supplierValidityDays: Number(e.target.value) })} className="mt-1 w-full rounded-xl border border-slate-200 bg-white p-3 text-xs font-bold text-slate-700" />
                     </label>
                 </div>
             </div>
@@ -238,7 +258,7 @@ const SettingsManager: React.FC = () => {
                             type="text" 
                             placeholder="เช่น https://yourdomain.com/manual.pdf"
                             value={manualUrl}
-                            onChange={(e) => setManualUrl(e.target.value)}
+                            onChange={(e) => setDraft({ ...draft, manualUrl: e.target.value })}
                             className="w-full bg-slate-50 border border-slate-200 p-3 md:p-4 rounded-2xl font-bold text-xs md:text-sm shadow-inner outline-none focus:border-blue-500 focus:ring-4 focus:ring-blue-500/10 transition-all text-slate-700"
                         />
                         <p className="text-[9px] text-slate-600 font-bold ml-1">เว้นว่างไว้หากไม่ต้องการให้แสดงปุ่มคู่มือ</p>
@@ -252,7 +272,7 @@ const SettingsManager: React.FC = () => {
                             type="text" 
                             placeholder="เช่น https://line.me/ti/p/@yourid"
                             value={supportUrl}
-                            onChange={(e) => setSupportUrl(e.target.value)}
+                            onChange={(e) => setDraft({ ...draft, supportUrl: e.target.value })}
                             className="w-full bg-slate-50 border border-slate-200 p-3 md:p-4 rounded-2xl font-bold text-xs md:text-sm shadow-inner outline-none focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10 transition-all text-slate-700"
                         />
                         <p className="text-[9px] text-slate-600 font-bold ml-1">เว้นว่างไว้หากไม่ต้องการให้แสดงปุ่มติดต่อ</p>
@@ -272,7 +292,7 @@ const SettingsManager: React.FC = () => {
                 Save Changes / บันทึก
              </button>
          </div>
-      </div>
+      </fieldset>
 
       {/* 📚 SECTION 2: MANUALS & ASSET MANAGEMENT */}
       <ExternalRegistrationEmailSettings />

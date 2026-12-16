@@ -108,8 +108,10 @@ async function installMocks(page, options = {}) {
   let user360ActivePermit = false;
   let user360NationalId = userNationalId;
   let personnelRole = 'USER';
+  let savedUser = profile('USER');
+  let directoryVendors = [{ id: vendorId, name: 'บริษัททดสอบ', status: 'APPROVED', created_at: '2026-07-29T00:00:00.000Z' }];
   const personnelProfile = () => ({
-    ...profile('USER'),
+    ...savedUser,
     role: personnelRole,
     last_login: '2026-07-29T00:00:00.000Z',
   });
@@ -362,13 +364,13 @@ async function installMocks(page, options = {}) {
             matches: [{ id: vendorId, name: 'บริษัททดสอบ', status: 'APPROVED', match_type: 'SIMILAR', match_score: 0.82 }],
           });
         }
-        return json(route, {
-          saved: true, created: !payload.vendor_id_param, reason: 'SAVED', matches: [],
-          vendor: { id: payload.vendor_id_param || '20000000-0000-4000-8000-000000000002', name, status: payload.status_param },
-        });
+        const vendor = { id: payload.vendor_id_param || '20000000-0000-4000-8000-000000000002', name, status: payload.status_param };
+        directoryVendors = [{ ...vendor, created_at: new Date().toISOString() }, ...directoryVendors.filter(row => row.id !== vendor.id)];
+        return json(route, { saved: true, created: !payload.vendor_id_param, reason: 'SAVED', matches: [], vendor });
       }
       if (rpc === 'admin_archive_vendor') {
         authDiagnostics.archiveVendorRequests += 1;
+        directoryVendors = directoryVendors.filter(row => row.id !== payload.vendor_id_param);
         return json(route, { archived: true, links_preserved: true, already_rejected: false });
       }
       if (rpc === 'admin_archive_user') {
@@ -387,11 +389,14 @@ async function installMocks(page, options = {}) {
           return json(route, { message: 'Active Work Permit must be revoked or expired before removing Contractor access' }, 400);
         }
         user360Programs = requestedPrograms;
+        savedUser.vendor_id = payload.vendor_id_param;
+        savedUser.vendors = savedUser.vendor_id === alternateVendor.id ? alternateVendor : savedUser.vendors;
         if (requestedPrograms.includes('CONTRACTOR')) user360ActivePermit = true;
         return json(route, user360Snapshot());
       }
       if (rpc === 'admin_update_user_profile') {
         authDiagnostics.legacyUserProfileUpdateRequests += 1;
+        savedUser.name = payload.name_param;
         return json(route, null);
       }
       if (rpc === 'admin_set_user_role') {
@@ -407,7 +412,7 @@ async function installMocks(page, options = {}) {
       }
       if (rpc === 'admin_get_directory_page') {
         if (payload.p_section === 'VENDORS') {
-          return json(route, { rows: [{ id: vendorId, name: 'บริษัททดสอบ', status: 'APPROVED', created_at: '2026-07-29T00:00:00.000Z' }], total: 1, stats: null });
+          return json(route, { rows: directoryVendors, total: directoryVendors.length, stats: null });
         }
         return json(route, {
           rows: [personnelProfile()], total: 1,
@@ -442,6 +447,10 @@ async function installMocks(page, options = {}) {
         });
         managedRevisions.set(payload.question_id_param, revisions);
         return json(route, payload.question_id_param);
+      }
+      if (rpc === 'admin_delete_question') {
+        managedQuestions = managedQuestions.filter(row => row.id !== payload.question_id_param);
+        return json(route, null);
       }
       if (rpc === 'admin_save_question') {
         const questionId = payload.question_id_param || '30000000-0000-4000-8000-000000999999';
@@ -509,13 +518,20 @@ async function installMocks(page, options = {}) {
       });
     }
     if (table === 'users') {
+      if (request.method() === 'PATCH') {
+        const patch = request.postDataJSON();
+        savedUser = { ...savedUser, ...patch };
+        if (patch.vendor_id === alternateVendor.id) savedUser.vendors = alternateVendor;
+      }
       if (request.method() !== 'GET') return json(route, []);
-      return json(route, expectsObject ? profile(currentRole) : [profile(currentRole)]);
+      const current = currentRole === 'USER' ? savedUser : profile(currentRole);
+      return json(route, expectsObject ? current : [current]);
     }
     if (table === 'vendors') return json(route, request.method() === 'GET' ? [{ id: vendorId, name: 'บริษัททดสอบ', status: 'APPROVED' }] : []);
     if (table === 'work_permits') {
       const permit = {
       id: '50000000-0000-4000-8000-000000000001', user_id: userId, permit_no: '2026070024',
+      verification_token: '50000000-0000-4000-8000-000000000002',
       expire_date: future, status: 'ACTIVE', created_at: '2026-07-29T00:00:00.000Z',
       };
       return json(route, expectsObject ? permit : [permit]);
@@ -715,6 +731,35 @@ async function assertDialogFitsViewport(page, selector, label) {
     || result.right > result.viewportWidth || result.bottom > result.viewportHeight;
   if (outsideViewport) throw new Error(`${label} is outside the viewport: ${JSON.stringify(result)}`);
   if (!result.isTopmost) throw new Error(`${label} is covered by another page element`);
+}
+
+async function refreshData(page, name, ...paths) {
+  const button = page.getByRole('button', { name, exact: true, disabled: false });
+  await button.waitFor();
+  const responses = paths.map(path => page.waitForResponse(response =>
+    new URL(response.url()).pathname.endsWith(path) && response.request().method() !== 'OPTIONS' && response.ok()
+  ));
+  await button.click();
+  await Promise.all(responses);
+  await button.waitFor();
+}
+
+async function assertDirectoryIdle(page, buttonName) {
+  await page.getByRole('button', { name: buttonName, exact: true, disabled: false }).waitFor();
+  let reads = 0;
+  const onRequest = request => {
+    if (request.url().endsWith('/rpc/admin_get_directory_page') && request.method() === 'POST') reads++;
+  };
+  page.on('request', onRequest);
+  try {
+    await page.clock.fastForward(125_000);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    if (reads) throw new Error(`${buttonName} unexpectedly polled the directory while idle`);
+    await refreshData(page, buttonName, '/rpc/admin_get_directory_page');
+    if (reads !== 1) throw new Error(`${buttonName} issued ${reads} directory reads per click`);
+  } finally {
+    page.off('request', onRequest);
+  }
 }
 
 async function assertAdminAuditHistory(page) {
@@ -1091,6 +1136,12 @@ try {
     waitUntil: 'domcontentloaded',
   });
   await invitationPage.getByText('ผู้ใช้ทดสอบระบบ', { exact: true }).waitFor();
+  await invitationPage.route('**/rpc/verify_induction_pass_token', route =>
+    json(route, [{ is_active: false, name: 'ผู้ใช้ทดสอบระบบ' }]), { times: 1 });
+  await refreshData(invitationPage, 'รีเฟรชสถานะบัตร', '/rpc/verify_induction_pass_token');
+  await invitationPage.getByRole('heading', { name: 'Account Suspended' }).waitFor();
+  await refreshData(invitationPage, 'รีเฟรชสถานะบัตร', '/rpc/verify_induction_pass_token');
+  await invitationPage.getByRole('heading', { name: 'AUTHORIZED' }).waitFor();
   await invitationContext.close();
 
   const userContext = await browser.newContext({ viewport: { width: 390, height: 844 }, acceptDownloads: true, reducedMotion: 'reduce' });
@@ -1138,7 +1189,28 @@ try {
   await userPage.getByRole('button', { name: 'เข้าสู่ระบบ', exact: true }).click();
   await login(userPage, userNationalId);
   await userPage.getByRole('heading', { name: 'ผู้ใช้ทดสอบระบบ', exact: true }).waitFor();
+  await refreshData(userPage, 'รีเฟรชข้อมูลและสิทธิ์การอบรม', '/users', '/work_permits', '/user_training_access',
+    '/rpc/get_my_supplier_outsource_status', '/rpc/get_public_feature_flags');
+  await userPage.setViewportSize({ width: 320, height: 700 });
+  if (await userPage.evaluate(() => document.documentElement.scrollWidth > innerWidth)) {
+    throw new Error('User dashboard overflows a narrow mobile screen');
+  }
+  await userPage.setViewportSize({ width: 390, height: 844 });
+  await userPage.getByRole('button', { name: 'ดูบัตร', exact: true }).first().click();
+  await refreshData(userPage, 'รีเฟรชข้อมูลบัตร', '/rpc/get_my_supplier_outsource_status');
+  await userPage.getByRole('button', { name: 'Back', exact: true }).click();
+  await userPage.getByRole('button', { name: 'History', exact: true }).first().click();
+  await userPage.getByText('INDUCTION', { exact: true }).waitFor();
+  await userPage.route('**/rest/v1/exam_history?*', route => json(route, { message: 'Offline' }, 400), { times: 1 });
+  await userPage.getByRole('button', { name: 'รีเฟรชประวัติการสอบ' }).click();
+  await userPage.getByRole('alert').filter({ hasText: 'กำลังแสดงข้อมูลเดิม' }).waitFor();
+  await userPage.getByText('INDUCTION', { exact: true }).waitFor();
+  await refreshData(userPage, 'รีเฟรชประวัติการสอบ', '/exam_history');
+  await userPage.getByRole('button', { name: 'Back', exact: true }).click();
   await userPage.getByRole('button', { name: 'แก้ไขข้อมูลส่วนตัว' }).click();
+  if (await userPage.getByRole('button', { name: 'รีเฟรชข้อมูลและสิทธิ์การอบรม', disabled: false }).count()) {
+    throw new Error('Profile refresh available during editing');
+  }
   const profileVendor = userPage.getByLabel('บริษัทของฉัน');
   await userPage.getByRole('searchbox', { name: 'ค้นหาชื่อบริษัท' }).fill('  nOrThErN  ');
   if (await profileVendor.inputValue() !== vendorId) throw new Error('Company search changed the existing profile affiliation');
@@ -1147,6 +1219,7 @@ try {
   await userPage.getByRole('button', { name: 'Save', exact: true }).click();
   if ((await profileSave).postDataJSON().vendor_id !== alternateVendor.id) throw new Error('Profile did not save the selected company ID');
   await userPage.getByRole('button', { name: 'แก้ไขข้อมูลส่วนตัว' }).waitFor();
+  await userPage.getByText(alternateVendor.name, { exact: true }).first().waitFor();
   await userPage.getByText('Supplier & Outsource', { exact: true }).first().waitFor();
   const readinessRegion = userPage.getByRole('region', { name: 'พร้อมเข้าพื้นที่', exact: true });
   await readinessRegion.waitFor();
@@ -1202,6 +1275,24 @@ try {
     throw new Error('Unexpected exam start audit after resume');
   }
   userPage.off('request', onExamStart);
+  for (let pageIndex = 0; pageIndex < 4; pageIndex++) {
+    const choices = userPage.getByText('คำตอบ ก', { exact: true });
+    for (let index = 0; index < 5; index++) await choices.nth(index).click();
+    if (pageIndex < 3) await userPage.getByRole('button', { name: /Next Page/i }).click();
+  }
+  const examCalls = [];
+  userPage.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === 'POST' && /\/(submit_safety_exam|get_my_supplier_outsource_status|notify-supplier-outsource)$/.test(path)) {
+      examCalls.push(path.split('/').pop());
+    }
+  });
+  await userPage.getByRole('button', { name: /Submit Exam/i }).click();
+  await userPage.getByRole('button', { name: /Get Card/i }).click();
+  await userPage.getByRole('heading', { name: 'Supplier & Outsource Pass', exact: true }).waitFor();
+  if (examCalls[0] !== 'submit_safety_exam' || examCalls.length !== 3 || new Set(examCalls).size !== 3) {
+    throw new Error('Expected one submission, one status read and one notification after passing the exam');
+  }
   await userContext.close();
 
   const registrationContext = await browser.newContext({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce' });
@@ -1265,6 +1356,8 @@ try {
   adminPage.on('dialog', (dialog) => dialog.accept());
   await login(adminPage, adminNationalId);
   await adminPage.getByText('Dashboard Analytics', { exact: false }).waitFor();
+  await refreshData(adminPage, 'โหลดคำขอรีเซต PIN ใหม่', '/api/set-auth-pin');
+  await refreshData(adminPage, 'รีเฟรชข้อมูล Dashboard', '/rpc/admin_get_dashboard_summary', '/rpc/admin_get_exam_history_page', '/vendors');
   await assertA11y(adminPage, 'desktop admin dashboard');
 
   const assertReportExport = async (title, worksheet, cell) => {
@@ -1295,6 +1388,7 @@ try {
 
   await adminPage.getByRole('button', { name: /Vendors & Users/i }).click();
   await adminPage.getByText('User & Vendor Compliance', { exact: false }).waitFor();
+  await refreshData(adminPage, 'รีเฟรชรายชื่อบริษัท', '/rpc/admin_get_directory_page', '/rpc/admin_get_vendor_duplicate_groups', '/vendors');
   const exportAudit = adminPage.waitForRequest(request =>
     request.method() === 'POST' && request.url().endsWith('/rpc/admin_record_directory_export'));
   const directoryDownload = adminPage.waitForEvent('download');
@@ -1327,10 +1421,16 @@ try {
   const uniqueVendorDialog = adminPage.getByRole('dialog', { name: 'เพิ่มบริษัทใหม่' });
   await uniqueVendorDialog.getByLabel('ชื่อบริษัท').fill('บริษัทใหม่เวนเดอร์');
   await uniqueVendorDialog.getByText('ไม่พบชื่อซ้ำหรือชื่อใกล้เคียง', { exact: true }).waitFor();
+  const pendingAfterCreate = adminPage.waitForResponse(response => response.request().method() === 'HEAD'
+    && new URL(response.url()).pathname.endsWith('/vendors') && response.ok());
   await uniqueVendorDialog.getByRole('button', { name: 'เพิ่มบริษัท', exact: true }).click();
   await adminPage.getByText('เพิ่มบริษัทสำเร็จ', { exact: true }).waitFor();
+  await pendingAfterCreate;
+  await adminPage.getByRole('row').filter({ hasText: 'บริษัทใหม่เวนเดอร์' }).waitFor();
   await adminPage.getByRole('button', { name: 'เก็บบริษัท บริษัททดสอบ' }).first().click();
   await adminPage.getByText('เก็บบริษัทแล้ว โดยยังรักษาข้อมูลเชื่อมโยงเดิม', { exact: true }).waitFor();
+  await adminPage.getByRole('row').filter({ hasText: 'บริษัททดสอบ' }).waitFor({ state: 'hidden' });
+  await adminPage.getByRole('row').filter({ hasText: 'บริษัทใหม่เวนเดอร์' }).waitFor();
   await adminPage.getByRole('button', { name: /^Personnel$/i }).click();
   const directoryVendor = adminPage.getByLabel('กรองบริษัทของผู้ใช้');
   const companySearch = adminPage.getByRole('searchbox', { name: 'ค้นหาชื่อบริษัท' });
@@ -1346,6 +1446,7 @@ try {
   await directoryVendor.selectOption('');
 
   const personnelRow = adminPage.getByRole('row').filter({ hasText: 'ผู้ใช้ทดสอบระบบ' });
+  await refreshData(adminPage, 'รีเฟรชรายชื่อผู้ใช้', '/rpc/admin_get_directory_page');
   await personnelRow.getByText('ผู้ใช้', { exact: true }).waitFor();
   await personnelRow.getByRole('button', { name: 'กำหนดสิทธิ์ของ ผู้ใช้ทดสอบระบบ' }).click();
   let roleDialog = adminPage.getByRole('dialog', { name: 'กำหนดสิทธิ์ผู้ใช้งาน' });
@@ -1356,6 +1457,7 @@ try {
   await adminPage.getByRole('button', { name: 'แก้ไข ผู้ใช้ทดสอบระบบ' }).first().click();
   let user360Dialog = adminPage.getByRole('dialog', { name: 'User 360 Profile' });
   await user360Dialog.waitFor();
+  await refreshData(adminPage, 'รีเฟรชข้อมูล User 360', '/rpc/admin_get_user360');
   await user360Dialog.getByText(`${userNationalId.slice(0, 3)}••••••${userNationalId.slice(-4)}`, { exact: true }).waitFor();
   await user360Dialog.getByRole('searchbox', { name: 'ค้นหาชื่อบริษัท' }).fill('NORTHERN');
   await user360Dialog.getByLabel('บริษัทของผู้ใช้', { exact: true }).selectOption(alternateVendor.id);
@@ -1364,6 +1466,9 @@ try {
   const supplierProgram = user360Dialog.getByLabel('Supplier and Outsource program');
   if (await contractorProgram.isChecked() || !(await supplierProgram.isChecked())) throw new Error('User 360 initial program state is incorrect');
   await user360Dialog.getByLabel('ชื่อผู้ใช้').fill('Draft name');
+  if (!(await user360Dialog.getByRole('button', { name: 'รีเฟรชข้อมูล User 360' }).isDisabled())) {
+    throw new Error('Refreshing User 360 would discard a draft');
+  }
   await user360Dialog.getByText('ผู้ใช้', { exact: true }).waitFor();
   await user360Dialog.getByRole('button', { name: 'เปลี่ยนสิทธิ์', exact: true }).click();
   roleDialog = adminPage.getByRole('dialog', { name: 'กำหนดสิทธิ์ผู้ใช้งาน' });
@@ -1387,6 +1492,7 @@ try {
   await user360Dialog.getByRole('button', { name: 'Save Protocol' }).click();
   await adminPage.getByText('อัปเดตข้อมูลพนักงานสำเร็จ', { exact: true }).waitFor();
   if (adminAuthDiagnostics.user360UpdateRequests !== 1) throw new Error('User 360 save did not use the atomic RPC exactly once');
+  await personnelRow.getByText(alternateVendor.name, { exact: true }).waitFor();
   const successfulUser360Payload = adminAuthDiagnostics.user360UpdatePayloads[0];
   if (!successfulUser360Payload.program_codes_param.includes('CONTRACTOR')
       || !successfulUser360Payload.program_codes_param.includes('SUPPLIER_OUTSOURCE')
@@ -1474,6 +1580,10 @@ try {
   await adminPage.getByRole('button', { name: /^Questions$/i }).click();
   await adminPage.getByText('Assessment Manager', { exact: false }).waitFor();
   await adminPage.getByText('Master Repository', { exact: true }).waitFor();
+  await adminPage.getByRole('button', { name: 'หน้าถัดไป', exact: true }).click();
+  await refreshData(adminPage, 'รีเฟรชคลังข้อสอบ', '/questions');
+  await adminPage.getByText('Page 2 / 2', { exact: true }).waitFor();
+  await adminPage.getByRole('button', { name: 'หน้าก่อนหน้า', exact: true }).click();
   await adminPage.getByText('เฉลย: ตัวเลือก 1 — คำตอบ ก', { exact: true }).first().waitFor();
   await adminPage.getByRole('button', { name: /ข้อมูลไม่ครบ\s*1/ }).click();
   await adminPage.getByText('แสดง 1 จาก 10 คำถาม', { exact: true }).waitFor();
@@ -1494,6 +1604,7 @@ try {
   const firstQuestionCard = adminPage.locator('[id="question-card-30000000-0000-4000-8000-000000000001"]');
   await firstQuestionCard.getByRole('button', { name: /ดูประวัติคำถาม/ }).click();
   await adminPage.getByRole('dialog', { name: 'ประวัติและการกู้คืนคำถาม' }).waitFor();
+  await refreshData(adminPage, 'รีเฟรชประวัติคำถาม', '/rpc/admin_get_question_revisions');
   await adminPage.getByText('รุ่นที่ 2', { exact: true }).waitFor();
   await adminPage.getByText('รุ่นที่ 1', { exact: true }).waitFor();
   await adminPage.getByText('ข้อมูลตั้งต้น', { exact: true }).waitFor();
@@ -1530,8 +1641,12 @@ try {
   await assertDialogFitsViewport(adminPage, '#question-edit-dialog', 'Mobile question edit modal');
   await adminPage.setViewportSize({ width: 1365, height: 900 });
   await adminPage.getByRole('button', { name: 'ปิดหน้าต่างแก้ไขคำถาม' }).click();
+  await adminPage.getByText('แสดง 11 จาก 11 คำถาม', { exact: true }).waitFor();
+  await adminPage.getByRole('button', { name: 'ลบคำถาม Q-999999', exact: true }).click();
+  await adminPage.getByText('แสดง 10 จาก 10 คำถาม', { exact: true }).waitFor();
   await adminPage.getByRole('button', { name: 'Supplier & Outsource', exact: true }).click();
   await adminPage.getByText('Program Control & Reporting', { exact: true }).waitFor();
+  await refreshData(adminPage, 'รีเฟรชข้อมูล Supplier & Outsource', '/rpc/admin_supplier_outsource_report');
   await assertA11y(adminPage, 'desktop supplier manager');
   await adminPage.getByRole('button', { name: 'Export', exact: true }).click();
   await assertReportExport('รายงาน Supplier & Outsource', 'Sheet1', 'F3');
@@ -1540,6 +1655,33 @@ try {
   }
   await adminPage.getByRole('button', { name: /^Settings$/i }).click();
   await adminPage.getByText('Threshold Settings', { exact: false }).waitFor();
+  const slider = adminPage.getByRole('slider', { name: 'เกณฑ์ผ่าน Induction' });
+  await slider.press('ArrowRight');
+  if (!(await adminPage.getByRole('button', { name: 'รีเฟรชการตั้งค่าระบบ' }).isDisabled())) {
+    throw new Error('Settings refresh would discard unsaved changes');
+  }
+  await slider.press('ArrowLeft');
+  await adminPage.route('**/rpc/get_runtime_system_settings', route =>
+    json(route, [{ key: 'PASSING_SCORE_INDUCTION', value: '90' }]), { times: 1 });
+  await refreshData(adminPage, 'รีเฟรชการตั้งค่าระบบ', '/rpc/get_runtime_system_settings');
+  if (await slider.inputValue() !== '90') throw new Error('Settings did not show the latest value');
+  const savedSettings = new Map();
+  await adminPage.route('**/rpc/admin_update_system_setting', route => {
+    const { key_param, value_param } = route.request().postDataJSON();
+    savedSettings.set(key_param, value_param);
+    return json(route, null);
+  });
+  await adminPage.route('**/rpc/get_runtime_system_settings', route =>
+    json(route, Array.from(savedSettings, ([key, value]) => ({ key, value }))));
+  await slider.press('ArrowLeft');
+  const confirmedSettings = adminPage.waitForResponse(response => response.url().endsWith('/rpc/get_runtime_system_settings'));
+  await adminPage.getByRole('button', { name: /Save Changes/i }).click();
+  await confirmedSettings;
+  await adminPage.getByRole('button', { name: 'รีเฟรชการตั้งค่าระบบ', disabled: false }).waitFor();
+  if (savedSettings.get('PASSING_SCORE_INDUCTION') !== '85' || await slider.inputValue() !== '85') {
+    throw new Error('Saved configuration was not reconciled with the server');
+  }
+  await refreshData(adminPage, 'รีเฟรชรายชื่อผู้รับ', '/rpc/admin_get_external_registration_notification_recipients');
   await assertA11y(adminPage, 'desktop settings');
 
   const externalApplication = {
@@ -1550,28 +1692,40 @@ try {
   };
   await adminPage.route('**/rpc/admin_get_external_access_applications', (route) => json(route, [externalApplication]));
   await adminPage.route('**/rpc/admin_get_external_access_application', (route) => json(route, {
-    application: externalApplication, vendor: null, types: [], coordinators: [], history: [],
+    application: externalApplication, vendor: externalApplication.status === 'APPROVED' ? alternateVendor : null, types: [], coordinators: [], history: [],
   }));
   await adminPage.route(/\/rpc\/admin_get_external_registration_vendors\?/, (route) => json(route, [
     { id: vendorId, name: 'บริษัททดสอบ', status: 'APPROVED' },
     { ...alternateVendor, status: 'PENDING' },
   ]));
-  await adminPage.route('**/rpc/admin_resolve_external_access_application', (route) => json(route, {
-    application_id: externalApplication.id, request_no: externalApplication.request_no, status: 'APPROVED', saved: true,
-  }));
+  await adminPage.route('**/rpc/admin_resolve_external_access_application', (route) => {
+    externalApplication.status = 'APPROVED';
+    externalApplication.vendor_name = alternateVendor.name;
+    return json(route, { application_id: externalApplication.id, request_no: externalApplication.request_no, status: 'APPROVED', saved: true });
+  });
   await adminPage.route('**/api/send-external-registration-result', (route) => json(route, { success: true, sent: 1 }));
   await adminPage.getByRole('button', { name: 'External Requests' }).click();
   await adminPage.getByRole('button', { name: /EXT-2026-000501/ }).click();
   await adminPage.getByRole('button', { name: /ใช้บริษัทเดิม/ }).click();
   await adminPage.getByRole('searchbox', { name: 'ค้นหาชื่อบริษัท' }).fill('northern');
   await adminPage.getByLabel('บริษัทเดิม', { exact: true }).selectOption({ label: `${alternateVendor.name} (PENDING)` });
+  await refreshData(adminPage, 'รีเฟรชรายละเอียดคำขอ', '/rpc/admin_get_external_access_application');
+  if (await adminPage.getByLabel('บริษัทเดิม', { exact: true }).inputValue() !== alternateVendor.id) {
+    throw new Error('Request refresh discarded draft vendor');
+  }
   await adminPage.getByRole('button', { name: 'อนุมัติและส่ง Email', exact: true }).click();
   await adminPage.getByText(`ใช้บริษัทเดิม: ${alternateVendor.name}`, { exact: true }).waitFor();
   const externalApproval = adminPage.waitForRequest((request) => request.url().endsWith('/rpc/admin_resolve_external_access_application'));
   await adminPage.getByRole('button', { name: 'ยืนยันอนุมัติและส่ง Email', exact: true }).click();
   if ((await externalApproval).postDataJSON().vendor_id_param !== alternateVendor.id) throw new Error('External request approval did not link the selected company');
   await adminPage.getByText(/บันทึกสถานะและส่ง Email ให้ผู้สมัครแล้ว/).waitFor();
+  await adminPage.getByRole('dialog', { name: 'รายละเอียดคำขอ' }).getByText('อนุมัติแล้ว', { exact: true }).first().waitFor();
   await adminPage.getByRole('button', { name: 'ปิดรายละเอียดคำขอ' }).click();
+  await adminPage.getByRole('button', { name: /EXT-2026-000501.*อนุมัติแล้ว/ }).waitFor();
+  await refreshData(adminPage, 'รีเฟรชรายการคำขอลงทะเบียน', '/rpc/admin_get_external_access_applications');
+  if (await adminPage.getByRole('dialog', { name: 'รายละเอียดคำขอ' }).count()) {
+    throw new Error('Request refresh reopened a closed drawer');
+  }
 
   await assertAdminAuditHistory(adminPage);
   await adminPage.setViewportSize({ width: 390, height: 844 });
@@ -1586,18 +1740,23 @@ try {
 
   const legacyAdminContext = await browser.newContext({ viewport: { width: 1365, height: 900 }, reducedMotion: 'reduce' });
   const legacyAdminPage = await legacyAdminContext.newPage();
+  await legacyAdminPage.clock.install();
   const legacyAdminDiagnostics = await installMocks(legacyAdminPage, { user360Enabled: false });
   await login(legacyAdminPage, adminNationalId);
   await legacyAdminPage.getByText('Dashboard Analytics', { exact: false }).waitFor();
   await legacyAdminPage.getByRole('button', { name: /Vendors & Users/i }).click();
   await legacyAdminPage.getByText('User & Vendor Compliance', { exact: false }).waitFor();
+  await assertDirectoryIdle(legacyAdminPage, 'รีเฟรชรายชื่อบริษัท');
   await legacyAdminPage.getByRole('button', { name: /^Personnel$/i }).click();
+  await assertDirectoryIdle(legacyAdminPage, 'รีเฟรชรายชื่อผู้ใช้');
   await legacyAdminPage.getByRole('button', { name: 'แก้ไข ผู้ใช้ทดสอบระบบ' }).first().click();
   const legacyEditDialog = legacyAdminPage.getByRole('dialog', { name: 'Edit Profile' });
   await legacyEditDialog.waitFor();
   if (await legacyEditDialog.getByText('Training Programs', { exact: true }).count()) throw new Error('Feature flag off exposed User 360 controls');
+  await legacyEditDialog.getByLabel('ชื่อผู้ใช้').fill('ชื่อหลังบันทึก');
   await legacyEditDialog.getByRole('button', { name: 'Save Protocol' }).click();
   await legacyAdminPage.getByText('อัปเดตข้อมูลพนักงานสำเร็จ', { exact: true }).waitFor();
+  await legacyAdminPage.getByRole('row').filter({ hasText: 'ชื่อหลังบันทึก' }).waitFor();
   if (legacyAdminDiagnostics.legacyUserProfileUpdateRequests !== 1
       || legacyAdminDiagnostics.user360ReadRequests !== 0
       || legacyAdminDiagnostics.user360UpdateRequests !== 0) {

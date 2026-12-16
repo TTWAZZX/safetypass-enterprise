@@ -19,9 +19,12 @@ interface AdminUserOption {
   vendors?: { name?: string } | null;
 }
 
+type ReportRow = SupplierOutsourceReportRow & { awaitingReport?: boolean };
+
 const SupplierOutsourceManager: React.FC = () => {
   const { showToast } = useToastContext();
-  const [rows, setRows] = useState<SupplierOutsourceReportRow[]>([]);
+  const [rows, setRows] = useState<ReportRow[]>([]);
+  const [reportWarning, setReportWarning] = useState(false);
   const [users, setUsers] = useState<AdminUserOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
@@ -41,7 +44,7 @@ const SupplierOutsourceManager: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [launchStatus, setLaunchStatus] = useState({ enabled: false, activeQuestionCount: 0 });
   const accessDialogRef = useRef<HTMLDivElement>(null);
-  useDialogFocus(showForm, accessDialogRef, () => setShowForm(false));
+  useDialogFocus(showForm, accessDialogRef, () => { if (!saving) setShowForm(false); });
 
   const loadData = async () => {
     setLoading(true);
@@ -54,6 +57,7 @@ const SupplierOutsourceManager: React.FC = () => {
       ]);
       if (userResponse.error) throw userResponse.error;
       setRows(report);
+      setReportWarning(false);
       setUsers(userResponse.data || []);
       setLaunchStatus(launch);
     } catch (error: any) {
@@ -75,7 +79,8 @@ const SupplierOutsourceManager: React.FC = () => {
     return () => document.removeEventListener('keydown', closeOnEscape);
   }, [showForm, saving]);
 
-  const statusOf = (row: SupplierOutsourceReportRow) => {
+  const statusOf = (row: ReportRow) => {
+    if (row.awaitingReport) return 'PENDING_REPORT';
     if (!row.result_status) return 'READY';
     if (row.result_status === 'FAILED') return 'FAILED';
     if (!row.expiration_date || new Date(row.expiration_date) <= new Date()) return 'EXPIRED';
@@ -83,6 +88,7 @@ const SupplierOutsourceManager: React.FC = () => {
     return 'PASSED';
   };
   const statusLabel = (status: string) => ({
+    PENDING_REPORT: 'รอข้อมูลผลสอบ',
     READY: 'พร้อมสอบ',
     PASSED: 'ผ่าน',
     FAILED: 'ไม่ผ่าน',
@@ -90,6 +96,7 @@ const SupplierOutsourceManager: React.FC = () => {
     EXPIRED: 'หมดอายุ',
   }[status] || status);
   const statusBadgeClass = (status: string) => ({
+    PENDING_REPORT: 'border-slate-200 bg-slate-100 text-slate-600',
     READY: 'border-blue-100 bg-blue-50 text-blue-700',
     PASSED: 'border-emerald-100 bg-emerald-50 text-emerald-700',
     FAILED: 'border-red-100 bg-red-50 text-red-700',
@@ -150,13 +157,36 @@ const SupplierOutsourceManager: React.FC = () => {
     )) return;
     setSaving(true);
     try {
-      await api.adminSetSupplierOutsourceAccessBulk({
+      const savedCount = await api.adminSetSupplierOutsourceAccessBulk({
         userIds: selectedUserIds, participantType, workType,
         accessStartDate: startDate || undefined, accessEndDate: endDate || undefined,
       });
       setShowForm(false);
-      await loadData();
-      showToast(`บันทึกสิทธิ์ผู้ใช้ ${selectedUserIds.length} คนเรียบร้อยแล้ว`, 'success');
+      // Apply the committed access fields immediately. Only the report can
+      // confirm the latest exam result or validity of a previous pass.
+      const ids = new Set(selectedUserIds);
+      if (savedCount === ids.size) {
+        const previous = new Map(rows.map(row => [row.user_id, row]));
+        const selected = new Map(users.map(user => [user.id, user]));
+        const savedRows = Array.from(ids, id => ({
+          user_id: id, name: previous.get(id)?.name || selected.get(id)?.name || '-',
+          company: previous.get(id)?.company || selected.get(id)?.vendors?.name || '-',
+          national_id: previous.get(id)?.national_id ?? null,
+          participant_type: participantType, work_type: workType,
+          access_start_date: startDate || null, access_end_date: endDate || null,
+          test_date: null, expiration_date: null, score: null, total_questions: null, result_status: null,
+          verification_token: null, passed_at: null, expires_at: null, last_score: null, last_status: null,
+          last_test_at: null, awaitingReport: true,
+        }));
+        setRows(current => [...savedRows, ...current.filter(row => !ids.has(row.user_id))]);
+      }
+      showToast(`บันทึกสิทธิ์ผู้ใช้ ${savedCount} คนเรียบร้อยแล้ว`, 'success');
+      try {
+        setRows(await api.getSupplierOutsourceReport());
+        setReportWarning(false);
+      } catch {
+        setReportWarning(true);
+      }
     } catch (error: any) {
       showToast('บันทึกไม่สำเร็จ: ' + error.message, 'error');
     } finally { setSaving(false); }
@@ -164,11 +194,13 @@ const SupplierOutsourceManager: React.FC = () => {
 
   const revokeAccess = async (row: SupplierOutsourceReportRow) => {
     if (!window.confirm(`ระงับสิทธิ์ Supplier & Outsource ของ ${row.name} ใช่หรือไม่?`)) return;
+    setSaving(true);
     try {
       await api.adminSetSupplierOutsourceAccess({ userId: row.user_id, enabled: false });
-      await loadData();
+      setRows(current => current.filter(item => item.user_id !== row.user_id));
       showToast('ระงับสิทธิ์เรียบร้อยแล้ว', 'success');
     } catch (error: any) { showToast(error.message, 'error'); }
+    finally { setSaving(false); }
   };
 
   const toggleFeature = async () => {
@@ -178,20 +210,22 @@ const SupplierOutsourceManager: React.FC = () => {
       return;
     }
     if (nextValue && !window.confirm('เปิดใช้งาน Supplier & Outsource สำหรับผู้ใช้ทั้งหมดใช่หรือไม่?')) return;
+    setSaving(true);
     try {
       await api.setSupplierOutsourceFeature(nextValue);
-      await loadData();
+      setLaunchStatus(current => ({ ...current, enabled: nextValue }));
       showToast(nextValue ? 'เปิดใช้งานโปรแกรมแล้ว' : 'ปิดใช้งานโปรแกรมแล้ว', 'success');
     } catch (error: any) { showToast('เปลี่ยนสถานะไม่สำเร็จ: ' + error.message, 'error'); }
+    finally { setSaving(false); }
   };
 
   return (
-    <div className="space-y-6 pb-12 text-left">
+    <fieldset disabled={saving || loading} className="min-w-0 space-y-6 pb-12 text-left">
       <div className="flex flex-col justify-between gap-4 md:flex-row md:items-center">
         <div><h2 className="text-2xl font-black uppercase text-slate-900">Supplier & Outsource</h2><p className="text-[10px] font-bold uppercase tracking-widest text-slate-600">Program Control & Reporting</p></div>
         <div className="flex flex-wrap gap-2">
           <button onClick={() => openForm()} className="flex min-h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-700 px-4 py-3 text-[9px] font-black uppercase tracking-widest text-white hover:bg-emerald-800 sm:flex-none"><Plus size={16}/> เพิ่มสิทธิ์</button>
-          <button type="button" onClick={() => setShowExport(true)} className="flex min-h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-3 text-[9px] font-black uppercase tracking-widest text-white sm:flex-none"><Download size={16}/> Export</button>
+          <button type="button" disabled={reportWarning || !!loadError} onClick={() => setShowExport(true)} className="flex min-h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-3 text-[9px] font-black uppercase tracking-widest text-white disabled:opacity-50 sm:flex-none"><Download size={16}/> Export</button>
           {showExport && (
             <ReportExportDialog
               title="รายงาน Supplier & Outsource"
@@ -211,6 +245,9 @@ const SupplierOutsourceManager: React.FC = () => {
         <button onClick={toggleFeature} disabled={!launchStatus.enabled && launchStatus.activeQuestionCount < 20} className={`min-h-11 rounded-xl px-4 py-3 text-[9px] font-black uppercase tracking-widest text-white disabled:cursor-not-allowed disabled:bg-slate-600 ${launchStatus.enabled ? 'bg-amber-800' : 'bg-emerald-700'}`}>{launchStatus.enabled ? 'ปิดโปรแกรม' : 'เปิดโปรแกรม'}</button>
       </div>
 
+      {reportWarning && <p role="alert" className="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">
+        บันทึกสิทธิ์แล้ว แต่โหลดผลสอบล่าสุดไม่สำเร็จ กรุณารีเฟรชข้อมูลก่อนส่งออกรายงาน
+      </p>}
       <div className="grid grid-cols-2 gap-3 md:grid-cols-5 xl:grid-cols-10">
         {Object.entries(stats).map(([key, value]) => <div key={key} className="rounded-2xl border border-slate-100 bg-white p-4 shadow-sm"><p className="text-[8px] font-black uppercase tracking-widest text-slate-600">{key.replace('_', ' ')}</p><p className="mt-1 text-2xl font-black text-slate-900">{value}</p></div>)}
       </div>
@@ -266,7 +303,7 @@ const SupplierOutsourceManager: React.FC = () => {
       {showForm && <div className="fixed inset-0 z-[140] flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm"><div ref={accessDialogRef} role="dialog" aria-modal="true" aria-labelledby="supplier-access-dialog-title" tabIndex={-1} className="max-h-[calc(100vh-2rem)] w-full max-w-lg overflow-y-auto rounded-[2rem] bg-white p-6 focus:outline-none"><div className="mb-5 flex justify-between"><div><h3 id="supplier-access-dialog-title" className="text-lg font-black uppercase">จัดการสิทธิ์</h3><p className="text-[9px] font-bold text-slate-600">Supplier & Outsource Access</p></div><button aria-label="ปิดหน้าต่างจัดการสิทธิ์" onClick={() => setShowForm(false)} className="min-h-11 min-w-11 rounded-full bg-slate-100 p-2 text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500"><X size={18}/></button></div><div className="space-y-3">
         {editingUserId ? <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs font-bold">{users.find((user) => user.id === editingUserId)?.name || 'ผู้ใช้'} — {users.find((user) => user.id === editingUserId)?.vendors?.name || '-'}</div> : <div className="rounded-xl border border-slate-200 p-3"><div className="relative"><Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"/><input aria-label="ค้นหาผู้ใช้" value={userSearch} onChange={(e) => setUserSearch(e.target.value)} placeholder="พิมพ์ชื่อ บริษัท หรือเลขบัตร" className="w-full rounded-lg bg-slate-50 py-3 pl-9 pr-3 text-xs font-bold outline-none"/></div><label className="mt-3 flex cursor-pointer items-center gap-2 border-b border-slate-100 pb-3 text-[10px] font-black text-emerald-700"><input type="checkbox" checked={allVisibleSelected} onChange={() => setSelectedUserIds(allVisibleSelected ? selectedUserIds.filter((id) => !selectableUsers.some((user) => user.id === id)) : Array.from(new Set([...selectedUserIds, ...selectableUsers.map((user) => user.id)])))} /> เลือกทั้งหมดที่แสดง ({selectableUsers.length} คน)</label><div className="mt-2 max-h-44 space-y-1 overflow-y-auto">{selectableUsers.map((user) => <label key={user.id} className="flex cursor-pointer items-start gap-2 rounded-lg p-2 hover:bg-slate-50"><input className="mt-0.5" type="checkbox" checked={selectedUserIds.includes(user.id)} onChange={() => setSelectedUserIds((current) => current.includes(user.id) ? current.filter((id) => id !== user.id) : [...current, user.id])}/><span className="text-[10px] font-bold text-slate-700">{user.name}<span className="block text-[9px] font-medium text-slate-400">{user.vendors?.name || '-'}{user.national_id ? ` • ${user.national_id}` : ''}</span></span></label>)}{selectableUsers.length === 0 && <p className="py-4 text-center text-[10px] font-bold text-slate-400">ไม่พบผู้ใช้</p>}</div><p className="mt-2 text-[9px] font-bold text-slate-500">เลือกแล้ว {selectedUserIds.length} คน</p></div>}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2"><select aria-label="ประเภทผู้ใช้" value={participantType} onChange={(e) => setParticipantType(e.target.value as SupplierOutsourceType)} className="rounded-xl border border-slate-200 p-3 text-xs font-bold"><option value="supplier">Supplier</option><option value="outsource">Outsource</option></select><select aria-label="ลักษณะงาน" value={workType} onChange={(e) => setWorkType(e.target.value as SupplierOutsourceWorkType)} className="rounded-xl border border-slate-200 p-3 text-xs font-bold"><option>Driver</option><option>Passenger</option><option>Trainee</option></select><input aria-label="วันที่เริ่มสิทธิ์" type="date" value={startDate} onChange={(e) => { setStartDate(e.target.value); setEndDate(addOneYearIsoDate(e.target.value)); }} className="rounded-xl border border-slate-200 p-3 text-xs font-bold"/><input aria-label="วันที่สิ้นสุดสิทธิ์" type="date" min={startDate || undefined} value={endDate} onChange={(e) => setEndDate(e.target.value)} className="rounded-xl border border-slate-200 p-3 text-xs font-bold"/></div><button onClick={saveAccess} disabled={saving || selectedUserIds.length === 0} aria-describedby={selectedUserIds.length === 0 ? 'supplier-access-disabled-reason' : undefined} className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-emerald-700 py-4 text-[10px] font-black uppercase tracking-widest text-white hover:bg-emerald-800 disabled:opacity-50">{saving ? <Loader2 size={16} className="animate-spin"/> : <ShieldCheck size={16}/>} บันทึกสิทธิ์ {selectedUserIds.length > 1 ? `${selectedUserIds.length} คน` : ''}</button>{selectedUserIds.length === 0 && <p id="supplier-access-disabled-reason" className="text-center text-[9px] font-bold text-amber-700" role="status">เลือกผู้ใช้อย่างน้อย 1 คนก่อนบันทึกสิทธิ์</p>}</div></div></div>}
-    </div>
+    </fieldset>
   );
 };
 

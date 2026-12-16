@@ -121,7 +121,10 @@ const AdminIdentityControls: React.FC<Props> = ({
       await onIdentityChanged();
       showToast(`แก้เลขบัตรสำเร็จ ผู้ใช้ต้องใช้ Temporary PIN 6 หลักท้ายภายใน ${new Date(result.temporaryPinExpiresAt).toLocaleTimeString('th-TH')}`, 'success');
     } catch (error: any) {
-      if (error?.status === 'RECOVERY_REQUIRED' && error?.operationId) setRecoveryOperationId(error.operationId);
+      if (error?.status === 'RECOVERY_REQUIRED' && error?.operationId) {
+        setRecoveryOperationId(error.operationId);
+        await onIdentityChanged();
+      }
       showToast(error?.message || 'แก้เลขบัตรไม่สำเร็จ', 'error');
     } finally { setBusyAction(''); }
   };

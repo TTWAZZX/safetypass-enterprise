@@ -3,13 +3,14 @@ import { api } from '../services/supabaseApi';
 import {
   Users, CheckCircle, XCircle, FileSpreadsheet,
   Search, Calendar,
-  Loader2, AlertCircle, RotateCcw, Filter, ChevronRight, ChevronLeft,
+  Loader2, AlertCircle, Filter, ChevronRight, ChevronLeft,
   ShieldCheck, AlertTriangle, UserX, Activity,
   ShieldAlert, Clock, ArrowRight, ChevronDown
 } from 'lucide-react';
 import { downloadSupplierOutsourceWorkbook, downloadWorkbook, reportNationalIdNumber } from '../services/excelExport';
 import { SupplierOutsourceReportRow } from '../types';
 import AsyncState from './AsyncState';
+import RefreshButton from './RefreshButton';
 import { calculateSupplierDashboardMetrics } from '../services/dashboardMetrics';
 import { buildAdminActionItems } from '../services/adminActionCenter';
 import AdminActionCenter from './AdminActionCenter';
@@ -19,9 +20,10 @@ import { useToastContext } from './ToastProvider';
 const DashboardCharts = lazy(() => import('./DashboardCharts'));
 
 const AdminDashboard: React.FC<{
+  onRefreshBadge: () => Promise<void>;
   onNavigateToUsers?: () => void;
   onNavigateToSupplier?: () => void;
-}> = ({ onNavigateToUsers, onNavigateToSupplier }) => {
+}> = ({ onNavigateToUsers, onNavigateToSupplier, onRefreshBadge }) => {
   const { showToast } = useToastContext();
   const [history, setHistory] = useState<any[]>([]);
   const [stats, setStats] = useState({ total: 0, passed: 0, failed: 0, suspended: 0 });
@@ -362,9 +364,7 @@ const AdminDashboard: React.FC<{
               />
             )}
           </div>
-          <button onClick={fetchData} title="รีเฟรชข้อมูล (Refresh)" aria-label="รีเฟรชข้อมูล Dashboard" className="min-h-11 min-w-11 p-3.5 bg-slate-100 text-slate-500 rounded-2xl hover:bg-blue-50 hover:text-blue-600 transition-all active:scale-90 flex-shrink-0">
-            <RotateCcw size={18} />
-          </button>
+          <RefreshButton label="รีเฟรชข้อมูล Dashboard" onRefresh={() => Promise.all([fetchData(), onRefreshBadge()])} />
         </div>
       </div>
 
