@@ -1746,8 +1746,10 @@ try {
   await legacyAdminPage.getByText('Dashboard Analytics', { exact: false }).waitFor();
   await legacyAdminPage.getByRole('button', { name: /Vendors & Users/i }).click();
   await legacyAdminPage.getByText('User & Vendor Compliance', { exact: false }).waitFor();
+  await legacyAdminPage.getByRole('row').filter({ hasText: 'บริษัททดสอบ' }).waitFor();
   await assertDirectoryIdle(legacyAdminPage, 'รีเฟรชรายชื่อบริษัท');
   await legacyAdminPage.getByRole('button', { name: /^Personnel$/i }).click();
+  await legacyAdminPage.getByRole('row').filter({ hasText: 'ผู้ใช้ทดสอบระบบ' }).waitFor();
   await assertDirectoryIdle(legacyAdminPage, 'รีเฟรชรายชื่อผู้ใช้');
   await legacyAdminPage.getByRole('button', { name: 'แก้ไข ผู้ใช้ทดสอบระบบ' }).first().click();
   const legacyEditDialog = legacyAdminPage.getByRole('dialog', { name: 'Edit Profile' });

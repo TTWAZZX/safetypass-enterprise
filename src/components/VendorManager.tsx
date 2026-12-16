@@ -208,6 +208,9 @@ const VendorManager: React.FC<{
   // the administrator is looking at when it finishes.
   useLayoutEffect(() => {
     currentView.current = view;
+    // The query starts on the next tick. Hide the previous rows and their
+    // actions before the new tab or filter can be used.
+    if (activeTab !== 'LOGS') setLoading(true);
     return () => {
       currentView.current = null;
       listRequest.current += 1;
