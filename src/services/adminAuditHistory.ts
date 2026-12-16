@@ -140,7 +140,7 @@ export const dailyFilters = (metric: DailyMetric): AuditFilters => ({
   attentionOnly: metric === 'attention',
 });
 
-// Resolve relative dates at request time so automatic refresh can cross Bangkok midnight.
+// Resolve relative dates on each request, including manual refresh after Bangkok midnight.
 const bangkokCalendar = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Bangkok', year: 'numeric', month: '2-digit', day: '2-digit',
 });

@@ -29,9 +29,9 @@ independently. Browser events cannot confirm that a file was saved.
   activity tied to that account ID as actor or subject. The role badge and
   role filter reflect the current profile. Historical events without a
   reliable account ID cannot be linked by name.
-- Automatic refresh starts disabled. Enabling it refreshes the selected page
-  every 30 seconds while the tab is visible and the detail panel is closed.
-  Neither viewing nor filtering audit history changes the event records.
+- Select **รีเฟรช** to update the history and daily counts while keeping the
+  current page and filters. The audit view makes no periodic requests.
+  Viewing and filtering history leave event records unchanged.
 - Select **เฉพาะคำขอรีเซต PIN** and search by the short request reference.
   A reviewed request is listed at review time. Earlier attempts remain
   separate events. Activation also has a separate entry in the full history.

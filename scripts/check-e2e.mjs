@@ -854,10 +854,12 @@ async function assertAdminAuditHistory(page) {
 
   await button('แบบกระชับ').click();
   if (await button('แบบกระชับ').getAttribute('aria-pressed') !== 'true') throw new Error('Compact mode not selected');
-  const autoRefresh = page.getByRole('checkbox', { name: 'รีเฟรชอัตโนมัติทุก 30 วินาที' });
-  await autoRefresh.check();
-  await autoRefresh.uncheck();
+  if (await page.getByRole('checkbox', { name: /รีเฟรชอัตโนมัติ/ }).count()) {
+    throw new Error('Audit refresh must be manual');
+  }
   await change(() => button('หน้าถัดไป').click(), { page_param: 2 });
+  await range(21, 21, 21);
+  await change(() => button('รีเฟรชประวัติ').click(), { ...defaults, page_param: 2, page_size_param: 20 });
   await range(21, 21, 21);
   await page.getByText('พนักงานคนที่ 18', { exact: true }).waitFor();
   await page.getByText('แก้ไขข้อมูลผู้ใช้งาน', { exact: true }).waitFor();
@@ -974,6 +976,8 @@ async function assertAdminAuditHistory(page) {
   await checkWidth();
   await assertA11y(page, 'mobile audit history');
   await change(() => button('เฉพาะคำขอรีเซต PIN').click(), { category_param: 'PIN_REQUESTS' });
+  await range(1, 1, 1);
+  await change(() => button('รีเฟรชประวัติ').click(), { category_param: 'PIN_REQUESTS', page_param: 1 });
   await range(1, 1, 1);
   await pinDetails.click();
   await dialog.getByText('ตั้ง PIN ใหม่แล้ว').waitFor();

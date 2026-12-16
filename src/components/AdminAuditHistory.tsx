@@ -61,28 +61,14 @@ export default function AdminAuditHistory({ initialCategory = 'ALL' }: { initial
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<AuditPageSize>(20);
   const [compact, setCompact] = useState(false);
-  const [automatic, setAutomatic] = useState(false);
   const [results, setResults] = useState<AuditPage | null>(null);
   const [selected, setSelected] = useState<AuditEvent | null>(null);
   const [updated, setUpdated] = useState<Date | null>(null);
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(true);
   const [failed, setFailed] = useState(false);
-  const [stale, setStale] = useState(false);
   const listStart = useRef<HTMLDivElement>(null);
-  const canRefresh = useRef(false);
-  const refreshPage = useRef<() => void>(null);
   const invalidDates = filters.range === 'CUSTOM' && Boolean(filters.from && filters.to && filters.from > filters.to);
-
-  useEffect(() => {
-    if (!automatic || selected || invalidDates) return;
-    canRefresh.current = true;
-    const polling = window.setInterval(() => refreshPage.current?.(), 30000);
-    return () => {
-      canRefresh.current = false;
-      window.clearInterval(polling);
-    };
-  }, [automatic, selected, invalidDates]);
 
   useEffect(() => {
     if (invalidDates) return;
@@ -90,15 +76,10 @@ export default function AdminAuditHistory({ initialCategory = 'ALL' }: { initial
     const { signal } = controller;
     setBusy(true);
     setFailed(false);
-    setStale(false);
-    let inFlight = false;
-    async function load(background: boolean) {
-      if (inFlight || signal.aborted) return;
-      if (background && (!canRefresh.current || document.hidden)) return;
-      inFlight = true;
+    const timer = window.setTimeout(async () => {
       try {
         const data = await getAuditHistory(filters, page, signal, pageSize);
-        if (signal.aborted || (background && (!canRefresh.current || document.hidden))) return;
+        if (signal.aborted) return;
         const last = Math.max(1, Math.ceil(data.total / data.page_size));
         if (page > last) {
           setPage(last);
@@ -106,25 +87,16 @@ export default function AdminAuditHistory({ initialCategory = 'ALL' }: { initial
         }
         setResults(data);
         setUpdated(new Date());
-        setStale(false);
-        setFailed(false);
-      } catch (error) {
+      } catch {
         if (signal.aborted) return;
-        if (background && (error as { code?: string })?.code !== '42501') setStale(true);
-        else {
-          setResults(null);
-          setFailed(true);
-        }
+        setResults(null);
+        setFailed(true);
       } finally {
-        inFlight = false;
-        if (!signal.aborted && !background) setBusy(false);
+        if (!signal.aborted) setBusy(false);
       }
-    }
-    const timer = window.setTimeout(() => void load(false), filters.search ? 275 : 0);
-    refreshPage.current = () => void load(true);
+    }, filters.search ? 275 : 0);
     return () => {
       window.clearTimeout(timer);
-      refreshPage.current = null;
       controller.abort();
     };
   }, [filters, invalidDates, page, pageSize, revision]);
@@ -162,16 +134,11 @@ export default function AdminAuditHistory({ initialCategory = 'ALL' }: { initial
           <p className="mt-1 text-xs text-slate-600">เวลาไทย{updated && ' · อัปเดตล่าสุด ' + updatedTime.format(updated) + ' น.'}</p>
         </div>
       </div>
-      <button type="button" className={iconButton + ' sm:order-last'} aria-label="รีเฟรชประวัติ" disabled={busy || invalidDates} onClick={reload}>
+      <button type="button" className={iconButton} aria-label="รีเฟรชประวัติ" disabled={busy || invalidDates} onClick={reload}>
         <RefreshCw size={16} className={busy && !invalidDates ? 'animate-spin' : ''} aria-hidden="true" />
         <span className="hidden lg:inline">รีเฟรช</span>
       </button>
-      <label className="flex min-h-8 cursor-pointer items-center gap-2 text-xs font-semibold text-slate-700 sm:ml-auto sm:mr-2">
-        <input type="checkbox" className="h-4 w-4 accent-blue-700" checked={automatic} onChange={e => setAutomatic(e.target.checked)} />
-        รีเฟรชอัตโนมัติทุก 30 วินาที
-      </label>
     </div>
-    {stale && !failed && <p role="alert" className="rounded-xl bg-amber-50 p-3 text-amber-900">อัปเดตอัตโนมัติไม่สำเร็จ กำลังแสดงข้อมูลจากการอัปเดตครั้งล่าสุด</p>}
     <DailySummary today={failed ? undefined : results?.today} filters={filters} onSelect={update} />
     <AuditHistoryFilters filters={filters} actors={results?.actors ?? []} update={update} invalidDates={invalidDates}
       attentionCount={busy || failed || invalidDates ? undefined : results?.attention_count} />
