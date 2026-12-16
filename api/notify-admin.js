@@ -1,6 +1,8 @@
 // ไฟล์: api/notify-admin.js
 import { cleanText, isRateLimited, requireAuthenticatedUser } from './_auth.js';
 import { createLoginButton } from './_lineMessages.js';
+import { pushLineNotification } from './_lineClient.js';
+import { recordLineAudit } from './_notificationAudit.js';
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -20,6 +22,7 @@ export default async function handler(req, res) {
   const ADMIN_LINE_USER_ID = process.env.ADMIN_LINE_USER_ID;
 
   if (!LINE_TOKEN || !ADMIN_LINE_USER_ID) {
+      await recordLineAudit('ADMIN_NOTICE', auth.user.id);
       console.warn("❌ LINE Credentials not found in Vercel Env Vars.");
       return res.status(500).json({ message: "Server configuration error: Missing LINE Tokens" });
   }
@@ -196,21 +199,14 @@ export default async function handler(req, res) {
   };
 
   try {
-    const response = await fetch('https://api.line.me/v2/bot/message/push', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${LINE_TOKEN}`
-      },
-      body: JSON.stringify({
-        to: ADMIN_LINE_USER_ID,
-        messages: [flexMessage]
-      })
+    const results = await pushLineNotification({
+      accessToken: LINE_TOKEN, message: flexMessage,
+      destinations: [{ kind: 'admin', id: ADMIN_LINE_USER_ID }], flow: 'admin_notice',
     });
-
+    await recordLineAudit('ADMIN_NOTICE', auth.user.id, results);
+    const [response] = results;
+    if (!response.status) return res.status(500).json({ message: 'Internal Server Error' });
     if (!response.ok) {
-      const errRes = await response.text();
-      console.error("LINE API Error:", errRes);
       return res.status(response.status).json({ message: 'Failed to send LINE notification' });
     }
 

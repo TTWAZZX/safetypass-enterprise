@@ -1,6 +1,7 @@
 import { cleanText, isRateLimited, requireAuthenticatedUser } from './_auth.js';
 import { createDeliveryResponse, getLineDestinations, getLinkedLineRecipient, pushLineNotification } from './_lineClient.js';
 import { createWorkPermitPassMessage } from './_lineMessages.js';
+import { recordLineAudit } from './_notificationAudit.js';
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ message: 'Method Not Allowed' });
@@ -19,6 +20,7 @@ export default async function handler(req, res) {
   const lineAccessToken = process.env.LINE_ACCESS_TOKEN;
   const lineGroupId = process.env.LINE_GROUP_ID;
   if (!lineAccessToken || !lineGroupId) {
+    await recordLineAudit('WORK_PERMIT', auth.user.id);
     return res.status(500).json({ message: 'LINE credentials missing' });
   }
 
@@ -81,6 +83,7 @@ export default async function handler(req, res) {
     });
     const targetState = getLineDestinations(lineGroupId, getLinkedLineRecipient(profile));
     const results = await pushLineNotification({ accessToken: lineAccessToken, message, destinations: targetState.destinations, flow: 'work_permit' });
+    await recordLineAudit('WORK_PERMIT', auth.user.id, results);
     const delivery = createDeliveryResponse(results, targetState);
     if (!delivery.success) {
       return res.status(502).json({ ...delivery, code: 'LINE_DELIVERY_FAILED', message: 'Failed to send LINE notification' });

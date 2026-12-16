@@ -4,7 +4,6 @@ import { supabase } from '../services/supabaseClient';
 import { api } from '../services/supabaseApi';
 import {
   AdminUser360,
-  AuditLog,
   SupplierOutsourceType,
   SupplierOutsourceWorkType,
   TrainingProgram,
@@ -29,7 +28,6 @@ import ImportPreviewDialog from './ImportPreviewDialog';
 import VendorImportReviewDialog, { VendorImportReviewItem } from './VendorImportReviewDialog';
 import UserRoleDialog, { UserRoleBadge, type RoleUser } from './UserRoleDialog';
 import AdminIdentityControls from './AdminIdentityControls';
-import { presentAuditLog } from '../services/auditPresentation';
 import { getAdminPromotionReadiness } from '../services/adminPromotionReadiness';
 import {
   getImportSummary,
@@ -48,15 +46,6 @@ const normalizeVendorNameForComparison = (name: string) => name
   .trim()
   .toLocaleLowerCase()
   .replace(/[\s\p{P}\p{S}]+/gu, '');
-
-const auditToneClasses = {
-  blue: 'bg-blue-50 text-blue-700 border-blue-100',
-  emerald: 'bg-emerald-50 text-emerald-700 border-emerald-100',
-  amber: 'bg-amber-50 text-amber-800 border-amber-100',
-  red: 'bg-red-50 text-red-700 border-red-100',
-  violet: 'bg-violet-50 text-violet-700 border-violet-100',
-  slate: 'bg-slate-100 text-slate-700 border-slate-200',
-};
 
 const registrationStatusToneClasses = {
   emerald: 'border-emerald-100 bg-emerald-50 text-emerald-800',
@@ -115,7 +104,7 @@ const emptyUserEditForm = (): UserEditForm => ({
   reason: '',
 });
 
-const VendorManager: React.FC<{ initialSearch?: string | null }> = ({ initialSearch }) => {
+const VendorManager: React.FC<{ initialSearch?: string | null; historyPanel: React.ReactElement }> = ({ initialSearch, historyPanel }) => {
   const { showToast } = useToastContext();
   
   const [activeTab, setActiveTab] = useState<'USERS' | 'VENDORS' | 'LOGS'>(initialSearch ? 'USERS' : 'VENDORS');
@@ -133,7 +122,6 @@ const VendorManager: React.FC<{ initialSearch?: string | null }> = ({ initialSea
   const [loadError, setLoadError] = useState('');
   const [dataList, setDataList] = useState<any[]>([]);
   const [allVendors, setAllVendors] = useState<Pick<Vendor, 'id' | 'name'>[]>([]);
-  const [logs, setLogs] = useState<any[]>([]);
   const [totalItems, setTotalItems] = useState(0);
   const [userStats, setUserStats] = useState<{ total: number; noCert: number; expired: number; expiring: number; valid: number } | null>(null);
   
@@ -203,6 +191,7 @@ const VendorManager: React.FC<{ initialSearch?: string | null }> = ({ initialSea
   }, []);
 
   const loadData = async (silent = false) => {
+    if (activeTab === 'LOGS') return;
     if (!silent) {
       setLoading(true);
       setLoadError('');
@@ -213,15 +202,14 @@ const VendorManager: React.FC<{ initialSearch?: string | null }> = ({ initialSea
           section: activeTab,
           page: currentPage,
           pageSize: itemsPerPage === -1 ? 5000 : itemsPerPage,
-          search: activeTab === 'LOGS' ? '' : searchQuery,
+          search: searchQuery,
           vendorFilter: activeTab === 'USERS' ? selectedVendorFilter : '',
           certFilter: activeTab === 'USERS' ? certFilter : '',
         }),
         activeTab === 'USERS' ? api.getVendors().catch(() => null) : null,
       ]);
 
-      if (activeTab === 'LOGS') setLogs(result.rows);
-      else setDataList(result.rows);
+      setDataList(result.rows);
       setTotalItems(result.total);
       setUserStats(activeTab === 'USERS' ? result.stats : null);
       const resultTotalPages = itemsPerPage === -1 ? 1 : Math.max(1, Math.ceil(result.total / itemsPerPage));
@@ -585,6 +573,17 @@ const VendorManager: React.FC<{ initialSearch?: string | null }> = ({ initialSea
       }
   };
 
+  const recordDirectoryExport = async (section: 'USERS' | 'VENDORS' | 'SELECTED_USERS', rowCount: number) => {
+    try {
+      const { error } = await supabase.rpc('admin_record_directory_export', {
+        section_param: section, row_count_param: rowCount,
+      });
+      if (error) throw error;
+    } catch {
+      console.warn('Directory export audit unavailable');
+    }
+  };
+
   const handleExport = async () => {
     let exportData = [];
     let fileName = '';
@@ -619,6 +618,7 @@ const VendorManager: React.FC<{ initialSearch?: string | null }> = ({ initialSea
     const rows = exportData.map((item) => headers.map((header) => item[header]));
     try {
       await downloadWorkbook(activeTab, headers, rows, fileName);
+      if (activeTab !== 'LOGS') void recordDirectoryExport(activeTab, rows.length);
       showToast('Exported Successfully', 'success');
     } catch (err) {
       console.error('Excel export error:', err);
@@ -904,6 +904,7 @@ const VendorManager: React.FC<{ initialSearch?: string | null }> = ({ initialSea
     const rows = exportData.map((item) => headers.map((header) => item[header]));
     try {
       await downloadWorkbook('Selected', headers, rows, `Selected_Users_${new Date().toISOString().split('T')[0]}.xlsx`);
+      void recordDirectoryExport('SELECTED_USERS', rows.length);
       showToast(`Exported ${selected.length} users`, 'success');
     } catch (err) {
       console.error('Excel export error:', err);
@@ -949,7 +950,6 @@ const VendorManager: React.FC<{ initialSearch?: string | null }> = ({ initialSea
   };
 
   const totalPages = itemsPerPage === -1 ? 1 : Math.ceil(totalItems / itemsPerPage);
-  const paginatedData = activeTab === 'LOGS' ? logs : dataList;
 
   const renderPagination = (position: 'top' | 'bottom') => {
     if (totalItems === 0) return null;
@@ -1058,12 +1058,14 @@ const VendorManager: React.FC<{ initialSearch?: string | null }> = ({ initialSea
         </div>
       </div>
 
-      {/* 🟢 Main Content Box */}
-      <div className="bg-white rounded-[1.5rem] md:rounded-[2.5rem] border border-slate-200 shadow-sm overflow-hidden min-h-[600px] flex flex-col">
+      {activeTab === 'LOGS' ? (
+        <React.Suspense fallback={<AsyncState variant="loading" title="กำลังเปิดประวัติระบบ" />}>
+          {historyPanel}
+        </React.Suspense>
+      ) : <div className="bg-white rounded-[1.5rem] md:rounded-[2.5rem] border border-slate-200 shadow-sm overflow-hidden min-h-[600px] flex flex-col">
         
         {/* Toolbar */}
         <div className="p-4 md:p-6 border-b border-slate-100 flex flex-col md:flex-row justify-between gap-4 bg-slate-50/50">
-          {activeTab !== 'LOGS' ? (
             <div className="flex flex-col md:flex-row gap-3 flex-1 w-full">
               {/* ช่องค้นหา */}
               <div className="relative flex-1 group w-full">
@@ -1126,11 +1128,8 @@ const VendorManager: React.FC<{ initialSearch?: string | null }> = ({ initialSea
                 </div>
               )}
             </div>
-          ) : <div className="w-full px-2 text-[10px] font-black text-slate-500 flex items-center gap-2"><ShieldCheck size={14} /> ประวัติการจัดการระบบ</div>}
           
           <div className="flex flex-wrap gap-2 w-full md:w-auto md:ml-auto">
-            {activeTab !== 'LOGS' && (
-              <>
                 <input type="file" ref={activeTab === 'USERS' ? userFileInputRef : vendorFileInputRef} className="hidden" accept=".xlsx" onChange={activeTab === 'USERS' ? handleUserImport : handleVendorImport} />
                 
                 <button 
@@ -1145,12 +1144,9 @@ const VendorManager: React.FC<{ initialSearch?: string | null }> = ({ initialSea
                 <button onClick={handleExport} className="min-h-11 flex-1 md:flex-none bg-white text-slate-600 border border-slate-200 px-4 py-3 rounded-xl font-black text-[10px] uppercase hover:bg-slate-50 transition-all flex items-center justify-center gap-2 shadow-sm"><Download size={14}/> Export</button>
                 <button onClick={() => loadData()} className="flex-none min-h-11 min-w-11 p-3 bg-slate-50 text-slate-400 rounded-xl hover:text-blue-600 transition-all active:scale-95 shadow-sm" aria-label="รีเฟรชข้อมูล"><RotateCcw size={18}/></button>
                 <button onClick={activeTab === 'USERS' ? handleAddUser : handleAddVendor} className="min-h-11 w-full sm:w-auto bg-blue-600 text-white px-6 py-3 rounded-xl font-black text-[10px] uppercase hover:bg-slate-900 transition-all shadow-lg active:scale-95 flex items-center justify-center gap-2"><Plus size={14}/> New Entry</button>
-              </>
-            )}
           </div>
         </div>
 
-        {activeTab !== 'LOGS' && (
           <div className="flex flex-col gap-3 border-b border-slate-100 bg-white px-4 py-3 md:flex-row md:items-center md:justify-between md:px-6" aria-live="polite">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <span className="text-[10px] font-black text-slate-700">พบ {totalItems.toLocaleString('th-TH')} รายการ</span>
@@ -1166,7 +1162,6 @@ const VendorManager: React.FC<{ initialSearch?: string | null }> = ({ initialSea
               </button>
             )}
           </div>
-        )}
 
         {activeTab === 'VENDORS' && vendorDuplicateGroups.length > 0 && (
           <div role="status" className="mx-4 mt-3 flex items-start gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 md:mx-6">
@@ -1227,7 +1222,7 @@ const VendorManager: React.FC<{ initialSearch?: string | null }> = ({ initialSea
             <AsyncState variant="loading" title="กำลังโหลดข้อมูลผู้ใช้และบริษัท" className="flex-1" />
           ) : loadError ? (
             <AsyncState variant="error" title="โหลดข้อมูลไม่สำเร็จ" description={loadError} onRetry={() => loadData()} className="flex-1" />
-          ) : paginatedData.length === 0 ? (
+          ) : dataList.length === 0 ? (
              <AsyncState variant="empty" title="ไม่พบข้อมูล" description={searchQuery || selectedVendorFilter || certFilter ? 'ลองล้างคำค้นหาหรือตัวกรองแล้วค้นหาอีกครั้ง' : 'เมื่อมีข้อมูลใหม่ รายการจะแสดงในส่วนนี้'} className="flex-1" />
           ) : (
             <div className="flex-1 flex flex-col">
@@ -1246,53 +1241,20 @@ const VendorManager: React.FC<{ initialSearch?: string | null }> = ({ initialSea
                             type="checkbox"
                             aria-label="เลือกผู้ใช้ทั้งหมดในหน้านี้"
                             className="w-4 h-4 rounded border-slate-300 cursor-pointer accent-blue-600"
-                            checked={paginatedData.length > 0 && paginatedData.every((i: any) => selectedIds.has(i.id))}
+                            checked={dataList.length > 0 && dataList.every((i: any) => selectedIds.has(i.id))}
                             onChange={() => setSelectedIds(prev =>
-                              prev.size === paginatedData.length ? new Set() : new Set(paginatedData.map((i: any) => i.id))
+                              prev.size === dataList.length ? new Set() : new Set(dataList.map((i: any) => i.id))
                             )}
                           />
                         </th>
                       )}
-                      {activeTab === 'LOGS' ? (
-                        <>
-                          <th className="px-8 py-5 text-left whitespace-nowrap">วันและเวลา</th>
-                          <th className="px-8 py-5 text-left whitespace-nowrap">ผู้ดำเนินการ</th>
-                          <th className="px-8 py-5 text-left whitespace-nowrap">กิจกรรม</th>
-                          <th className="px-8 py-5 text-left whitespace-nowrap">รายการที่เกี่ยวข้อง</th>
-                        </>
-                      ) : (
-                        <>
-                          <th className="px-8 py-5 text-left whitespace-nowrap">Profile / Identity</th>
-                          <th className="px-8 py-5 text-left whitespace-nowrap">Compliance / Status</th>
-                          <th className="px-8 py-5 text-center whitespace-nowrap">Protocol Actions</th>
-                        </>
-                      )}
+                      <th className="px-8 py-5 text-left whitespace-nowrap">Profile / Identity</th>
+                      <th className="px-8 py-5 text-left whitespace-nowrap">Compliance / Status</th>
+                      <th className="px-8 py-5 text-center whitespace-nowrap">Protocol Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-50 bg-white">
-                    {activeTab === 'LOGS' ? (
-                      paginatedData.map((log: AuditLog) => {
-                        const audit = presentAuditLog(log);
-                        return (
-                          <tr key={log.id} className="align-top transition-colors hover:bg-slate-50/50">
-                            <td className="px-8 py-5 text-[11px] font-bold text-slate-500 whitespace-nowrap">{new Date(log.created_at).toLocaleString('th-TH')}</td>
-                            <td className="px-8 py-5 text-xs font-bold text-slate-700 break-all">{audit.actorLabel}</td>
-                            <td className="px-8 py-5">
-                              <span className={`inline-flex rounded-full border px-2.5 py-1 text-[9px] font-black ${auditToneClasses[audit.tone]}`}>{audit.actionLabel}</span>
-                              <p className="mt-2 max-w-sm text-[10px] font-bold leading-relaxed text-slate-600">{audit.summary}</p>
-                            </td>
-                            <td className="px-8 py-5">
-                              <p className="text-xs font-black text-slate-700">{audit.targetLabel}</p>
-                              <details className="mt-2 text-[9px] font-bold text-slate-400">
-                                <summary className="cursor-pointer select-none hover:text-blue-600">รายละเอียดทางเทคนิค</summary>
-                                <p className="mt-1 max-w-xs break-all font-mono font-medium">{audit.technicalReference}</p>
-                              </details>
-                            </td>
-                          </tr>
-                        );
-                      })
-                    ) : (
-                      paginatedData.map(item => {
+                    {dataList.map(item => {
                         const itemCs = activeTab === 'USERS' ? getCertStatus(item) : '';
                         const rowBorder = activeTab !== 'USERS' ? '' :
                           item.is_active === false ? 'border-l-4 border-l-red-400' :
@@ -1407,31 +1369,14 @@ const VendorManager: React.FC<{ initialSearch?: string | null }> = ({ initialSea
                           </td>
                         </tr>
                         );
-                      })
-                    )}
+                    })}
                   </tbody>
                 </table>
               </div>
 
               {/* 📱 MOBILE VIEW (CARDS) */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3 xl:hidden flex-1 pb-4 pt-3">
-                 {activeTab === 'LOGS' ? (
-                    paginatedData.map((log: AuditLog) => {
-                      const audit = presentAuditLog(log);
-                      return (
-                        <div key={log.id} className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
-                            <span className="text-[10px] font-bold text-slate-400">{new Date(log.created_at).toLocaleString('th-TH')}</span>
-                            <span className={`rounded-full border px-2.5 py-1 text-[9px] font-black ${auditToneClasses[audit.tone]}`}>{audit.actionLabel}</span>
-                          </div>
-                          <div><p className="text-[9px] font-black text-slate-400">ผู้ดำเนินการ</p><p className="mt-1 break-all text-xs font-bold text-slate-700">{audit.actorLabel}</p></div>
-                          <div><p className="text-[9px] font-black text-slate-400">รายการที่เกี่ยวข้อง</p><p className="mt-1 text-xs font-black text-slate-700">{audit.targetLabel}</p><p className="mt-1 text-[10px] font-bold leading-relaxed text-slate-500">{audit.summary}</p></div>
-                          <details className="rounded-xl bg-slate-50 p-3 text-[9px] font-bold text-slate-400"><summary className="cursor-pointer select-none">รายละเอียดทางเทคนิค</summary><p className="mt-2 break-all font-mono font-medium">{audit.technicalReference}</p></details>
-                        </div>
-                      );
-                    })
-                 ) : (
-                    paginatedData.map((item: any) => {
+                 {dataList.map((item: any) => {
                       const cardCs = activeTab === 'USERS' ? getCertStatus(item) : '';
                       const cardBorder = activeTab !== 'USERS' ? 'border-slate-200' :
                         item.is_active === false ? 'border-red-200' :
@@ -1540,8 +1485,7 @@ const VendorManager: React.FC<{ initialSearch?: string | null }> = ({ initialSea
                          </div>
                       </div>
                       );
-                    })
-                 )}
+                 })}
               </div>
               
               {/* ✅ แถบ Pagination ด้านล่าง */}
@@ -1549,7 +1493,7 @@ const VendorManager: React.FC<{ initialSearch?: string | null }> = ({ initialSea
             </div>
           )}
         </div>
-      </div>
+      </div>}
 
       {vendorDialogOpen && typeof document !== 'undefined' && createPortal(
         <div className="fixed inset-0 z-[300] flex items-center justify-center p-3 sm:p-5">
@@ -1906,7 +1850,7 @@ const User360AccessEditor: React.FC<{
 };
 
 const TabButton = ({ active, onClick, icon, label }: any) => (
-  <button onClick={onClick} aria-current={active ? 'page' : undefined} className={`min-h-11 shrink-0 px-4 md:px-5 py-3 rounded-xl text-[10px] font-black uppercase tracking-widest flex items-center gap-2 transition-all whitespace-nowrap active:scale-95 focus:outline-none focus:ring-2 focus:ring-blue-500 ${active ? 'bg-white text-blue-600 shadow-md border-b-2 border-blue-500' : 'text-slate-600 hover:text-slate-800 hover:bg-white/50'}`}>{icon} {label}</button>
+  <button onClick={onClick} aria-current={active ? 'page' : undefined} className={`min-h-11 shrink-0 px-2 min-[390px]:px-4 md:px-5 py-3 rounded-xl text-[10px] font-black uppercase min-[390px]:tracking-widest flex items-center gap-1 min-[390px]:gap-2 transition-all whitespace-nowrap active:scale-95 focus:outline-none focus:ring-2 focus:ring-blue-500 ${active ? 'bg-white text-blue-600 shadow-md border-b-2 border-blue-500' : 'text-slate-600 hover:text-slate-800 hover:bg-white/50'}`}>{icon} {label}</button>
 );
 
 export default VendorManager;

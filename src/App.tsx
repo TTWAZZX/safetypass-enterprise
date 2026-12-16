@@ -143,7 +143,7 @@ const AppContent: React.FC = () => {
         <div className="max-w-7xl mx-auto px-4 h-16 flex justify-between items-center gap-4">
           
           <div className="flex items-center gap-3">
-            <div className="bg-gradient-to-br from-blue-600 to-indigo-600 p-2 rounded-xl shadow-lg shadow-blue-500/20 ring-1 ring-white/10">
+            <div className={`bg-gradient-to-br from-blue-600 to-indigo-600 p-2 rounded-xl shadow-lg shadow-blue-500/20 ring-1 ring-white/10 ${currentUser?.role === 'ADMIN' ? 'max-[375px]:hidden' : ''}`}>
               <Shield size={20} className="text-white" />
             </div>
             <div className="flex flex-col">

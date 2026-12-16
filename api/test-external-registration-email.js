@@ -1,5 +1,6 @@
 import { cleanText, isRateLimited, requireAdminUser } from './_auth.js';
 import { renderExternalRegistrationTestEmail, sendExternalRegistrationEmail } from './_externalRegistrationEmail.js';
+import { emailStatus, recordNotificationAudit } from './_notificationAudit.js';
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ message: 'Method Not Allowed' });
@@ -15,12 +16,15 @@ export default async function handler(req, res) {
     return res.status(400).json({ message: 'Invalid recipient email' });
   }
 
+  const event = { channel: 'EMAIL', audience: 'ADMIN', flow: 'REGISTRATION_TEST', actor_id: auth.user.id };
   try {
     const message = renderExternalRegistrationTestEmail(recipientName);
-    await sendExternalRegistrationEmail({ to: recipientEmail, ...message });
+    const delivery = await sendExternalRegistrationEmail({ to: recipientEmail, ...message });
+    await recordNotificationAudit([{ ...event, status: emailStatus(delivery) }]);
     return res.status(200).json({ success: true });
   } catch (error) {
-    console.error('External registration test email failed:', error);
+    await recordNotificationAudit([{ ...event, status: emailStatus(null, error) }]);
+    console.error('External registration test email failed');
     return res.status(503).json({ message: error?.message || 'Email service is unavailable' });
   }
 }

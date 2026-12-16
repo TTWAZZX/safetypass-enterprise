@@ -437,7 +437,13 @@ const ExamSystem: React.FC<ExamSystemProps> = ({
               <button 
                 disabled={!hasReadManual} 
                 aria-describedby={!hasReadManual ? 'manual-confirmation-reason' : undefined}
-                onClick={() => setStep('EXAM')} 
+                onClick={() => {
+                  setStep('EXAM');
+                  // Report only an explicit start, never question preloading or resume.
+                  void supabase.rpc('record_my_exam_start', { exam_type_param: type })
+                    .then(({ error }) => { if (error) console.warn('Exam start audit unavailable'); },
+                      () => console.warn('Exam start audit unavailable'));
+                }}
                 className="w-full bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 text-white font-black py-4 md:py-5 rounded-2xl shadow-lg shadow-blue-200 transition-all text-xs uppercase tracking-widest disabled:shadow-none flex items-center justify-center gap-2 active:scale-95"
               >
                 {t('exam.start')} <ChevronRight size={16} />

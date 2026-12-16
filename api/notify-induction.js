@@ -1,6 +1,7 @@
 import { cleanText, isRateLimited, requireAuthenticatedUser } from './_auth.js';
 import { createInductionPassMessage } from './_lineMessages.js';
 import { createDeliveryResponse, getLineDestinations, getLinkedLineRecipient, pushLineNotification } from './_lineClient.js';
+import { recordLineAudit } from './_notificationAudit.js';
 
 const MAX_NOTIFICATION_AGE_MS = 30 * 60 * 1000;
 
@@ -16,6 +17,7 @@ export default async function handler(req, res) {
   const lineAccessToken = process.env.LINE_ACCESS_TOKEN;
   const lineGroupId = process.env.LINE_GROUP_ID;
   if (!lineAccessToken || !lineGroupId) {
+    await recordLineAudit('INDUCTION', auth.user.id);
     return res.status(500).json({ message: 'LINE credentials missing' });
   }
 
@@ -67,6 +69,7 @@ export default async function handler(req, res) {
 
     const targetState = getLineDestinations(lineGroupId, getLinkedLineRecipient(profile));
     const results = await pushLineNotification({ accessToken: lineAccessToken, message, destinations: targetState.destinations, flow: 'induction' });
+    await recordLineAudit('INDUCTION', auth.user.id, results);
     const delivery = createDeliveryResponse(results, targetState);
     if (!delivery.success) {
       return res.status(502).json({ ...delivery, code: 'LINE_DELIVERY_FAILED', message: 'Failed to send LINE notification' });

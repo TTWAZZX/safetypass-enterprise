@@ -20,10 +20,13 @@ const requestId = '12345678-1234-4abc-abcd-123456789000';
 const admin = { authorization: 'Bearer admin-token' };
 const approve = { action: 'approve-pin-request', requestId, identityVerified: true };
 const mail = vi.mocked(sendExternalRegistrationEmail, { partial: true });
-const adminSession = () => upstream.mockResolvedValueOnce(reply({ id: 'test-admin' })).mockResolvedValueOnce(reply(true));
+const adminId = '10000000-0000-4000-8000-000000000001';
+const adminSession = () => upstream.mockResolvedValueOnce(reply({ id: adminId })).mockResolvedValueOnce(reply(true));
 const active = { reset_state: 'ACTIVE', expires_at: expiry };
 const upstream = vi.fn();
 const reply = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
+const auditBatches = () => upstream.mock.calls.filter(([url]) => url.endsWith('/rpc/service_record_notification_audit'))
+  .map(([, options]) => JSON.parse(options.body).events_param);
 let ip = 0;
 
 async function invoke(handler: typeof pin, payload: object, token = '', headers = {}) {
@@ -60,12 +63,17 @@ describe('PIN request approval', () => {
     vi.stubEnv('LINE_ACCESS_TOKEN', 'mock-line-token');
     vi.stubEnv('LINE_GROUP_ID', 'configured-group');
     const recipients = ['one@example.org', 'two@example.org'];
-    upstream.mockResolvedValueOnce(reply({ id: requestId, recipients })).mockResolvedValueOnce(reply({}));
+    upstream.mockResolvedValueOnce(reply({ id: requestId, recipients })).mockResolvedValueOnce(reply({}))
+      .mockResolvedValueOnce(reply(true));
     mail.mockResolvedValue({ accepted: [recipients[0]] });
     const result = await invoke(pin, body);
     expect(result.statusCode).toBe(202);
     expect(result.body).toEqual({ ok: true });
-    expect(upstream).toHaveBeenCalledTimes(2);
+    expect(upstream).toHaveBeenCalledTimes(3);
+    expect(auditBatches()).toEqual([[
+      { channel: 'EMAIL', audience: 'ADMIN', flow: 'PIN_REQUEST', status: 'SUCCESS', request_id: requestId, count: 2 },
+      { channel: 'LINE', audience: 'GROUP', flow: 'PIN_REQUEST', status: 'SUCCESS', request_id: requestId, count: 1 },
+    ]]);
     expect(upstream.mock.calls[0][0]).toContain('service_request_pin_reset');
     expect(mail.mock.calls.map(([message]) => message.to)).toEqual(recipients);
     const push = JSON.parse(upstream.mock.calls[1][1].body);
@@ -77,6 +85,20 @@ describe('PIN request approval', () => {
     expect(JSON.stringify([push,mail.mock.calls])).not.toContain(body.email);
   });
 
+  it('records partial email results and missing LINE without disclosing them to the applicant', async () => {
+    vi.stubEnv('LINE_ACCESS_TOKEN', '');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const recipients = ['one@example.org', 'two@example.org'];
+    upstream.mockResolvedValueOnce(reply({ id: requestId, recipients })).mockResolvedValueOnce(reply(true));
+    mail.mockResolvedValueOnce({ accepted: [recipients[0]] }).mockRejectedValueOnce(new Error(recipients[1]));
+    expect((await invoke(pin, body)).body).toEqual({ ok: true });
+    expect(auditBatches()).toEqual([[
+      { channel: 'EMAIL', audience: 'ADMIN', flow: 'PIN_REQUEST', status: 'SUCCESS', request_id: requestId, count: 1 },
+      { channel: 'EMAIL', audience: 'ADMIN', flow: 'PIN_REQUEST', status: 'FAILED', request_id: requestId, count: 1 },
+      { channel: 'LINE', audience: 'GROUP', flow: 'PIN_REQUEST', status: 'FAILED', request_id: requestId, count: 1 },
+    ]]);
+  });
+
   it('returns the same receipt for duplicate or unknown accounts without alerting admins', async () => {
     upstream.mockResolvedValueOnce(reply(null));
     const result = await invoke(pin, body);
@@ -84,6 +106,18 @@ describe('PIN request approval', () => {
     expect(result.body).toEqual({ ok: true });
     expect(upstream).toHaveBeenCalledTimes(1);
     expect(mail).not.toHaveBeenCalled();
+  });
+
+  it('records unavailable admin destinations without trying to send a PIN request notice', async () => {
+    vi.stubEnv('LINE_GROUP_ID', '');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    upstream.mockResolvedValueOnce(reply({ id: requestId, recipients: [] })).mockResolvedValueOnce(reply(true));
+    expect((await invoke(pin, body)).statusCode).toBe(202);
+    expect(mail).not.toHaveBeenCalled();
+    expect(auditBatches()).toEqual([[
+      { channel: 'EMAIL', audience: 'ADMIN', flow: 'PIN_REQUEST', status: 'FAILED', request_id: requestId, count: 1 },
+      { channel: 'LINE', audience: 'GROUP', flow: 'PIN_REQUEST', status: 'FAILED', request_id: requestId, count: 1 },
+    ]]);
   });
 
   it('blocks malformed submissions and retired device reset requests', async () => {
@@ -117,7 +151,8 @@ describe('PIN request approval', () => {
   it('notifies the stored applicant only after activation, never an address supplied during review', async () => {
     adminSession().mockResolvedValueOnce(reply({ state: 'PROCESSING', user_id: userId, identity: nationalId }))
       .mockResolvedValueOnce(reply(user)).mockResolvedValueOnce(reply(active))
-      .mockResolvedValueOnce(reply({ email: body.email, expires_at: expiry })).mockResolvedValueOnce(reply({ sent: true }));
+      .mockResolvedValueOnce(reply({ email: body.email, expires_at: expiry })).mockResolvedValueOnce(reply({ sent: true }))
+      .mockResolvedValueOnce(reply(true));
     mail.mockResolvedValueOnce({ accepted: [body.email] });
     const result = await invoke(pin, { ...approve, userId: 'other', email: 'other@example.org' }, '', admin);
     expect(result.body).toEqual({ ok: true, emailSent: true, expiresAt: expiry });
@@ -128,6 +163,9 @@ describe('PIN request approval', () => {
     expect(mail.mock.calls[0][0].html).toContain('อนุมัติ');
     expect(mail.mock.calls[0][0].text).not.toContain(nationalId.slice(-6));
     expect(JSON.stringify(result.body)).not.toContain(nationalId);
+    expect(auditBatches()).toEqual([[
+      { channel: 'EMAIL', audience: 'APPLICANT', flow: 'PIN_RESULT', status: 'SUCCESS', request_id: requestId, actor_id: adminId, count: 1 },
+    ]]);
   });
 
   it('never sends a success notice if activation fails', async () => {
@@ -140,14 +178,38 @@ describe('PIN request approval', () => {
   it('resends a failed notification without writing another password', async () => {
     adminSession().mockResolvedValueOnce(reply({ state: 'PROCESSING', user_id: userId, identity: nationalId }))
       .mockResolvedValueOnce(reply(user)).mockResolvedValueOnce(reply(active))
-      .mockResolvedValueOnce(reply({ email: body.email, expires_at: expiry }));
+      .mockResolvedValueOnce(reply({ email: body.email, expires_at: expiry })).mockResolvedValueOnce(reply(true));
     mail.mockRejectedValueOnce(new Error('SMTP unavailable'));
     const result = await invoke(pin, approve, '', admin);
     expect(result.body).toEqual({ ok: true, emailSent: false, expiresAt: expiry });
-    adminSession().mockResolvedValueOnce(reply({ email: body.email, expires_at: expiry })).mockResolvedValueOnce(reply({ sent: true }));
+    adminSession().mockResolvedValueOnce(reply({ email: body.email, expires_at: expiry })).mockResolvedValueOnce(reply({ sent: true }))
+      .mockResolvedValueOnce(reply(true));
     mail.mockResolvedValueOnce({ accepted: [body.email] });
     expect((await invoke(pin, { action: 'resend-pin-result', requestId }, '', admin)).body.emailSent).toBe(true);
     expect(upstream.mock.calls.filter(([,options]) => options.method === 'PUT')).toHaveLength(1);
+    const item = { channel: 'EMAIL', audience: 'APPLICANT', request_id: requestId, actor_id: adminId, count: 1 };
+    expect(auditBatches()).toEqual([
+      [{ ...item, flow: 'PIN_RESULT', status: 'FAILED' }],
+      [{ ...item, flow: 'PIN_RESEND', status: 'SUCCESS' }],
+    ]);
+  });
+
+  it('does not record a delivery when a resend cannot acquire a lease', async () => {
+    adminSession().mockResolvedValueOnce(reply(null));
+    expect((await invoke(pin, { action: 'resend-pin-result', requestId }, '', admin)).statusCode).toBe(409);
+    expect(mail).not.toHaveBeenCalled();
+    expect(auditBatches()).toEqual([]);
+  });
+
+  it('keeps an accepted result sent even if recording its transport audit fails', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    adminSession().mockResolvedValueOnce(reply({ email: body.email, expires_at: expiry })).mockResolvedValueOnce(reply({ sent: true }))
+      .mockRejectedValueOnce(new Error('Audit timeout'));
+    mail.mockResolvedValueOnce({ accepted: [body.email] });
+    const response = await invoke(pin, { action: 'resend-pin-result', requestId }, '', admin);
+    expect(response.body).toEqual({ ok: true, emailSent: true });
+    expect(mail).toHaveBeenCalledTimes(1);
+    expect(auditBatches()).toHaveLength(1);
   });
 
   it('finishes a pending device reset only after temporary sign-in succeeds', async () => {

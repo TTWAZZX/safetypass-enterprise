@@ -10,11 +10,13 @@ const VendorManager = lazy(() => import('./VendorManager'));
 const SettingsManager = lazy(() => import('./SettingsManager'));
 const SupplierOutsourceManager = lazy(() => import('./SupplierOutsourceManager'));
 const ExternalRegistrationAdmin = lazy(() => import('./ExternalRegistrationAdmin'));
+const AdminAuditHistory = lazy(() => import('./AdminAuditHistory'));
 
 import {
   LayoutGrid,
   ClipboardList,
   Building2,
+  History,
   Settings,
   ShieldCheck,
 } from 'lucide-react';
@@ -66,7 +68,7 @@ const RegistrationInvitationForm = () => {
 const AdminPanel: React.FC = () => {
   const [stats, setStats] = useState<any>(null);
   const [loading, setLoading] = useState(true);
-  const [activePage, setActivePage] = useState<'DASHBOARD' | 'QUESTIONS' | 'VENDORS' | 'SUPPLIER_OUTSOURCE' | 'EXTERNAL_REGISTRATION' | 'SETTINGS'>('DASHBOARD');
+  const [activePage, setActivePage] = useState<'DASHBOARD' | 'QUESTIONS' | 'VENDORS' | 'SUPPLIER_OUTSOURCE' | 'EXTERNAL_REGISTRATION' | 'AUDIT' | 'SETTINGS'>('DASHBOARD');
   
   // ✅ สร้าง State เพื่อเก็บคำค้นหาที่อาจส่งมาจาก LINE
   const [searchQuery, setSearchQuery] = useState<string | null>(null);
@@ -126,17 +128,19 @@ const AdminPanel: React.FC = () => {
           <SidebarButton icon={<Building2 size={18} />} label="Vendors & Users" badge={stats?.pendingVendors} active={activePage === 'VENDORS'} onClick={() => setActivePage('VENDORS')} />
           <SidebarButton icon={<ShieldCheck size={18} />} label="Supplier & Outsource" active={activePage === 'SUPPLIER_OUTSOURCE'} onClick={() => setActivePage('SUPPLIER_OUTSOURCE')} />
           <SidebarButton icon={<ClipboardList size={18} />} label="External Requests" active={activePage === 'EXTERNAL_REGISTRATION'} onClick={() => setActivePage('EXTERNAL_REGISTRATION')} />
+          <SidebarButton icon={<History size={18} />} label="ประวัติระบบ (Audit Log)" active={activePage === 'AUDIT'} onClick={() => setActivePage('AUDIT')} />
           <SidebarButton icon={<Settings size={18} />} label="Settings" active={activePage === 'SETTINGS'} onClick={() => setActivePage('SETTINGS')} />
         </nav>
       </aside>
 
       {/* 📱 BOTTOM NAVIGATION (สำหรับ Mobile) */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 bg-white border-t border-slate-200 px-2 py-2 pb-safe z-[100] flex justify-around items-center shadow-[0_-10px_25px_rgba(0,0,0,0.05)]">
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 bg-white border-t border-slate-200 px-1 py-2 pb-safe z-[100] flex justify-around items-center shadow-[0_-10px_25px_rgba(0,0,0,0.05)]">
         <MobileTab icon={<LayoutGrid size={20} />} label="Home" active={activePage === 'DASHBOARD'} onClick={() => setActivePage('DASHBOARD')} />
         <MobileTab icon={<ClipboardList size={20} />} label="Exam" active={activePage === 'QUESTIONS'} onClick={() => setActivePage('QUESTIONS')} />
         <MobileTab icon={<Building2 size={20} />} label="Users" badge={stats?.pendingVendors} active={activePage === 'VENDORS'} onClick={() => setActivePage('VENDORS')} />
         <MobileTab icon={<ShieldCheck size={20} />} label="S&O" active={activePage === 'SUPPLIER_OUTSOURCE'} onClick={() => setActivePage('SUPPLIER_OUTSOURCE')} />
         <MobileTab icon={<ClipboardList size={20} />} label="External" active={activePage === 'EXTERNAL_REGISTRATION'} onClick={() => setActivePage('EXTERNAL_REGISTRATION')} />
+        <MobileTab icon={<History size={20} />} label="ประวัติระบบ" active={activePage === 'AUDIT'} onClick={() => setActivePage('AUDIT')} />
         <MobileTab icon={<Settings size={20} />} label="Config" active={activePage === 'SETTINGS'} onClick={() => setActivePage('SETTINGS')} />
       </nav>
 
@@ -144,7 +148,7 @@ const AdminPanel: React.FC = () => {
       <main className="min-w-0 flex-1 p-4 md:p-6 lg:p-8 w-full max-w-full overflow-x-hidden pb-24 md:pb-8 min-h-screen md:min-h-0">
         
         {activePage === 'DASHBOARD' && <AdminPinRequests />}
-        {activePage !== 'DASHBOARD' && (
+        {activePage !== 'DASHBOARD' && activePage !== 'AUDIT' && (
             <div className="flex flex-col md:flex-row justify-between items-start md:items-end gap-4 mb-6 md:mb-8">
                 <div className="space-y-1">
                     <h1 className="text-2xl md:text-3xl font-black text-slate-900 tracking-tight uppercase leading-none">
@@ -165,10 +169,11 @@ const AdminPanel: React.FC = () => {
               {activePage === 'QUESTIONS' && <QuestionManager />}
               {activePage === 'VENDORS' && <>
                 <RegistrationInvitationForm />
-                <VendorManager initialSearch={searchQuery} />
+                <VendorManager initialSearch={searchQuery} historyPanel={<AdminAuditHistory initialCategory="DIRECTORY" />} />
               </>}
               {activePage === 'SUPPLIER_OUTSOURCE' && <SupplierOutsourceManager />}
               {activePage === 'EXTERNAL_REGISTRATION' && <ExternalRegistrationAdmin />}
+              {activePage === 'AUDIT' && <AdminAuditHistory />}
               {activePage === 'SETTINGS' && <SettingsManager />}
           </div>
         </Suspense>
@@ -179,14 +184,14 @@ const AdminPanel: React.FC = () => {
 
 /* --- SHARED COMPONENTS --- */
 const SidebarButton = ({ icon, label, active, onClick, badge }: any) => (
-  <button onClick={onClick} className={`min-h-11 w-full flex items-center justify-between px-4 py-3 rounded-2xl font-black text-[10px] uppercase tracking-widest transition-all duration-300 active:scale-95 group ${active ? 'bg-slate-900 text-white shadow-xl shadow-slate-900/10 translate-x-1' : 'text-slate-500 hover:bg-slate-50'}`}>
+  <button onClick={onClick} aria-current={active ? 'page' : undefined} className={`min-h-11 w-full flex items-center justify-between px-4 py-3 rounded-2xl font-black text-[10px] uppercase tracking-widest transition-all duration-300 active:scale-95 group ${active ? 'bg-slate-900 text-white shadow-xl shadow-slate-900/10 translate-x-1' : 'text-slate-500 hover:bg-slate-50'}`}>
     <div className="flex items-center gap-3">{icon} {label}</div>
     {badge > 0 && <span className="bg-red-500 text-white text-[8px] font-black px-1.5 py-0.5 rounded-lg animate-pulse">{badge}</span>}
   </button>
 );
 
 const MobileTab = ({ icon, label, active, onClick, badge }: any) => (
-  <button onClick={onClick} className={`flex min-h-11 flex-col items-center justify-center gap-1 relative flex-1 py-2 transition-all ${active ? 'text-blue-700' : 'text-slate-600'}`}>
+  <button onClick={onClick} aria-current={active ? 'page' : undefined} className={`flex min-h-11 min-w-0 flex-col items-center justify-center gap-1 relative flex-1 py-2 transition-all ${active ? 'text-blue-700' : 'text-slate-600'}`}>
     <div className={`transition-transform duration-300 ${active ? 'scale-110 -translate-y-1' : ''}`}>{icon}</div>
     <span className="text-[8px] font-black uppercase tracking-tighter">{label}</span>
     {active && <div className="absolute bottom-0 w-1 h-1 bg-blue-600 rounded-full" />}

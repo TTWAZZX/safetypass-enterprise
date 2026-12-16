@@ -1,5 +1,51 @@
 # Security deployment checklist
 
+## Admin audit history
+
+Apply the following migrations in order before publishing the API and web client.
+
+1. `20261216120000_admin_audit_history.sql` adds the read-only admin query.
+2. `20261216122000_activity_audit_writers.sql` adds the restricted activity writer,
+   notification service RPC, queue delivery trigger and client event RPCs.
+3. `20261216123000_audit_auth_events.sql` attaches login, lockout and PIN events.
+4. `20261216124000_audit_business_events.sql` attaches registration, profile,
+   exam, question, permit, supplier pass and configuration events.
+
+The read-only `admin_get_audit_history` function checks `is_admin()` and
+returns selected fields only. Keep PINs, national IDs, contact addresses,
+messages, question contents, answer keys and credentials out of this history.
+Only the service role can submit delivery outcomes. Browser events are limited
+to the signed-in user's eligible exam start and an admin's directory workbook
+creation. The server still records exam results and protected ID disclosures
+independently. Browser events cannot confirm that a file was saved.
+
+- Open **ประวัติระบบ** for all recorded events or **Vendors & Users → ประวัติ**
+  for the directory filter. The date range includes both dates in Bangkok.
+- Select **เฉพาะคำขอรีเซต PIN** and search by the short request reference.
+  A reviewed request is listed at review time. Earlier attempts remain
+  separate events. Activation also has a separate entry in the full history.
+- Names are resolved from the current profiles using the saved account IDs.
+  Deleted accounts can have no display name. Failed login events identify
+  the affected account only. The login counter must actually change for a
+  failed login to be recorded. Unknown identities do not create entries.
+- Select **รายการที่ควรตรวจสอบ** to filter the current result set. Review
+  markers cover the third and fourth failed login attempts, lockout, denied
+  ID access, recovery or rollback, failed or unconfirmed notifications,
+  PIN processing past two minutes and active approved PINs with no saved
+  mail confirmation after 30 seconds. Past failures remain visible after a
+  successful retry. These markers do not change account or request state.
+- Delivery success means the service accepted the message. Inbox delivery
+  and message opens are unknown. Check the associated request and retries
+  before resending. A lost outbox lease counts as unconfirmed.
+- Additional events begin when the relevant writers are installed. No
+  backfill is performed. The temporary PIN login and change are linked only
+  when the account, reviewer and deadline match. Expiration events are
+  recorded on existing status transitions. No new scheduled task is needed.
+  Logging is best effort so a failure to record activity can leave a gap
+  without interrupting an exam, login or provider delivery.
+- Run `npm run test:db:staging-bootstrap` on a disposable database, then
+  `npm test`, `npm run build` and `npm run test:e2e` for the client checks.
+
 ## Administrator-approved PIN requests
 
 Apply `20261214180000_admin_pin_requests.sql` before deploying the new API.
