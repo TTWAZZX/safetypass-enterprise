@@ -12,12 +12,15 @@ declare
 begin
   foreach rpc in array array[
     'public.record_auth_login_failure(text)', 'public.record_auth_login_success(text,integer)',
-    'public.complete_auth_pin_change(uuid,text)', 'public.audit_auth_event()', 'public.audit_pin_request_closure()'
+    'public.complete_auth_pin_change(uuid,text)', 'public.audit_auth_event()', 'public.audit_auth_activity(uuid,boolean)',
+    'public.audit_pin_request_closure()'
   ] loop
     assert not has_function_privilege('anon', rpc, 'EXECUTE');
     assert not has_function_privilege('authenticated', rpc, 'EXECUTE');
     if rpc not like 'public.audit_%' then
       assert has_function_privilege('service_role', rpc, 'EXECUTE');
+    else
+      assert not has_function_privilege('service_role', rpc, 'EXECUTE');
     end if;
   end loop;
   assert not has_table_privilege('authenticated','public.user_auth_security','UPDATE');
@@ -31,7 +34,6 @@ begin
            encode(extensions.digest(split_part(email,'@',1),'sha256'),'hex')
     from auth.users where id in (owner_id,reviewer);
   update public.user_auth_security set pin_version=2 where user_id=reviewer;
-  perform set_config('safetypass.auth_event','idle',true);
 
   -- Only counted attempts can produce a login failure. Neither a random ID
   -- nor another submission while locked should create a new activity.
@@ -43,7 +45,6 @@ begin
   end loop;
   assert (attempt->>'locked_until')::timestamptz = now() + interval '15 minutes';
   perform public.record_auth_login_failure(nid);
-  assert current_setting('safetypass.auth_event') = 'idle';
   assert (select count(*) from public.audit_logs where target=subject and action='AUTH_LOGIN_FAILED') = 5;
   assert (select count(*) from public.audit_logs where target=subject and action='AUTH_ACCOUNT_LOCKED'
             and (details::jsonb->>'locked_until')::timestamptz = now() + interval '15 minutes'
@@ -56,13 +57,11 @@ begin
   update public.users set last_login=now() where id=owner_id;
   assert not exists(select 1 from public.audit_logs where target=subject and action='AUTH_LOGIN_SUCCEEDED');
   perform public.complete_auth_pin_change(owner_id,nid);
-  assert current_setting('safetypass.auth_event') = 'idle';
   assert (select count(*) from public.audit_logs where target=subject and action='PIN_SETUP_COMPLETED'
           and actor_user_id=owner_id) = 1;
   -- Successful consecutive logins both count, even with no changes to the counters.
   perform public.record_auth_login_success(nid,2);
   perform public.record_auth_login_success(nid,2);
-  assert current_setting('safetypass.auth_event') = 'idle';
   perform public.complete_auth_pin_change(owner_id,nid);
   assert (select count(*) from public.audit_logs where target=subject and action='PIN_CHANGED'
           and actor_user_id=owner_id) = 1;
