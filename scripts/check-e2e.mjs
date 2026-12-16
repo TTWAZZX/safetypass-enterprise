@@ -720,139 +720,276 @@ async function assertDialogFitsViewport(page, selector, label) {
 async function assertAdminAuditHistory(page) {
   const reviewer = { id: adminId, name: 'อารีย์ ผู้อนุมัติ' };
   const editor = { id: '10000000-0000-4000-8000-000000000003', name: 'สมชาย ผู้แก้ไข' };
+  const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Bangkok' }).format(new Date());
+  const day = offset => new Date(Date.parse(today) + offset * 86400000).toISOString().slice(0, 10);
+  const at = time => today + 'T' + time + 'Z';
   const approval = {
     id: pinRequestId, action: 'PIN_REQUEST_ACCEPTED', category: 'PIN', status: 'APPROVED',
-    actor_id: reviewer.id, actor_name: reviewer.name, created_at: '2026-12-15T03:13:22Z',
-    target_name: 'ผู้ขอทดสอบ', vendor_name: 'บริษัททดสอบ', reference: 'ABCD1234', details: {},
+    actor_id: reviewer.id, actor_name: reviewer.name, actor_role: 'ADMIN', created_at: at('03:13:22'),
+    target_id: userId, target_name: 'ผู้ขอทดสอบ', vendor_name: 'บริษัททดสอบ', reference: 'ABCD1234', details: {},
     pin: {
-      state: 'APPROVED', reviewer_name: reviewer.name, requested_at: '2026-12-15T03:10:00Z',
-      reviewed_at: '2026-12-15T03:13:22Z', expires_at: '2026-12-15T03:43:22Z',
-      mail_attempt_at: '2026-12-15T03:13:23Z', mailed_at: '2026-12-15T03:13:25Z',
+      state: 'APPROVED', reviewer_name: reviewer.name, requested_at: at('03:10:00'),
+      reviewed_at: at('03:13:22'), expires_at: at('03:43:22'),
+      mail_attempt_at: at('03:13:23'), mailed_at: at('03:13:25'),
       activity: [
-        { at: '2026-12-15T03:10:02Z', action: 'EMAIL_SENT', flow: 'PIN_REQUEST', count: 2 },
-        { at: '2026-12-15T03:13:25Z', action: 'EMAIL_SENT', flow: 'PIN_RESULT', count: 1 },
-        { at: '2026-12-15T03:15:00Z', action: 'AUTH_TEMP_PIN_SUCCEEDED' },
-        { at: '2026-12-15T03:16:00Z', action: 'PIN_CHANGED' },
+        { at: at('03:10:02'), action: 'EMAIL_SENT', flow: 'PIN_REQUEST', count: 2 },
+        { at: at('03:13:25'), action: 'EMAIL_SENT', flow: 'PIN_RESULT', count: 1 },
+        { at: at('03:15:00'), action: 'AUTH_TEMP_PIN_SUCCEEDED' },
+        { at: at('03:16:00'), action: 'PIN_CHANGED' },
       ],
     },
   };
-  const edits = Array.from({ length: 20 }, (_, index) => ({
-    id: String(index), action: 'EDIT_USER', category: 'USERS', status: 'SUCCESS',
-    actor_id: editor.id, actor_name: editor.name, created_at: '2026-12-14T03:00:00Z',
+  const notifications = [
+    {
+      id: 'b100abcd-0000-4000-8000-000000000001', action: 'LINE_UNCONFIRMED', category: 'LINE', status: 'UNCONFIRMED',
+      created_at: at('03:10:03'), actor_id: null, actor_name: 'ระบบอัตโนมัติ', actor_role: 'SYSTEM',
+      target_id: userId, target_name: approval.target_name, pin: null, attention_reason: 'DELIVERY_UNKNOWN',
+      details: { flow: 'PIN_REQUEST', audience: 'GROUP', target_count: 1 }, reference: 'B100ABCD',
+    },
+    {
+      id: 'c100abcd-0000-4000-8000-000000000002', action: 'EMAIL_SENT', category: 'EMAIL', status: 'SUCCESS',
+      created_at: at('03:13:25'), actor_id: reviewer.id, actor_name: reviewer.name, actor_role: 'ADMIN',
+      target_id: userId, target_name: approval.target_name, pin: null,
+      details: { flow: 'PIN_RESULT', audience: 'APPLICANT', target_count: 1 }, reference: 'C100ABCD',
+    },
+  ];
+  const edits = Array.from({ length: 18 }, (_, index) => ({
+    id: `80000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+    action: 'EDIT_USER', category: 'USERS', status: 'SUCCESS', actor_role: 'ADMIN',
+    actor_id: editor.id, actor_name: editor.name, created_at: day(-1) + 'T03:00:00Z',
+    target_id: `90000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
     target_name: `พนักงานคนที่ ${index + 1}`, vendor_name: 'บริษัททดสอบ', reference: null,
     details: { changed_fields: ['vendor_id'] }, pin: null,
   }));
-  edits[1] = {
-    ...edits[1], action: 'LINE_UNCONFIRMED', category: 'LINE', status: 'UNCONFIRMED',
-    actor_id: null, actor_name: 'ระบบอัตโนมัติ', attention_reason: 'DELIVERY_UNKNOWN',
-    details: { flow: 'PIN_REQUEST', audience: 'GROUP', target_count: 1 }, reference: 'B100ABCD',
-  };
+  const history = [notifications[1], approval, notifications[0], ...edits];
+  const rpc = '/rpc/admin_get_audit_history_v2';
   let failNextHistory = false;
-  await page.route('**/rpc/admin_get_audit_history', route => {
+  await page.route('**' + rpc, route => {
     if (route.request().method() === 'OPTIONS') return json(route, {});
     if (failNextHistory) {
       failNextHistory = false;
       return json(route, { message: 'Test failure' }, 503);
     }
-    const { category_param, page_param, page_size_param, status_param, attention_only_param } = route.request().postDataJSON();
-    const rows = status_param === 'REJECTED' ? []
-      : ['PIN', 'PIN_REQUESTS'].includes(category_param) ? [approval] : [approval, ...edits];
+    const {
+      category_param, page_param, page_size_param, status_param, attention_only_param,
+      person_param, actor_param, actor_role_param, date_from_param, date_to_param, search_param, actions_param,
+    } = route.request().postDataJSON();
+    const rows = history.filter(row => {
+      const date = row.created_at.slice(0, 10);
+      if ((date_from_param && date < date_from_param) || (date_to_param && date > date_to_param)) return false;
+      if (person_param && person_param !== row.target_id && person_param !== row.actor_id) return false;
+      if (actor_param && actor_param !== row.actor_id) return false;
+      if (actor_role_param !== 'ALL' && actor_role_param !== row.actor_role) return false;
+      if (status_param !== 'ALL' && status_param !== row.status) return false;
+      if (search_param && !actions_param?.includes(row.action)
+        && ![row.actor_name, row.target_name, row.reference].some(text => text?.includes(search_param))) return false;
+      if (category_param === 'PIN_REQUESTS') return Boolean(row.pin);
+      if (category_param === 'NOTIFICATIONS') return ['EMAIL', 'LINE'].includes(row.category);
+      if (category_param === 'DIRECTORY') return ['USERS', 'PIN'].includes(row.category);
+      return category_param === 'ALL' || category_param === row.category;
+    });
     const flagged = rows.filter(row => row.attention_reason);
     const results = attention_only_param ? flagged : rows;
     const offset = (page_param - 1) * page_size_param;
     return json(route, {
       rows: results.slice(offset, offset + page_size_param), total: results.length,
       attention_count: flagged.length,
+      today: { date: today, total: 3, pin_requests: 1, notifications: 2, attention: 1, critical: 0 },
       page: page_param, page_size: page_size_param, actors: [reviewer, editor],
     });
   });
-  const auditRequest = matches => page.waitForRequest(request =>
-    request.method() === 'POST' && request.url().endsWith('/rpc/admin_get_audit_history')
-    && matches(request.postDataJSON()));
-  const category = page.getByRole('combobox', { name: 'หมวดหมู่' });
-  const search = page.getByLabel('ค้นหาประวัติ');
-  const pinReference = page.getByText('#ABCD1234', { exact: true });
-  await page.getByRole('button', { name: /Audit Log/i }).click();
+  const button = name => page.getByRole('button', { name, exact: typeof name === 'string' });
+  const select = name => page.getByRole('combobox', { name, exact: true });
+  const range = (first, last, total) =>
+    page.getByText(`กำลังแสดง ${first}–${last} จาก ${total} รายการ`).first().waitFor();
+  const category = select('หมวดหมู่');
+  const pageSize = select('รายการต่อหน้า');
+  const role = select('ประเภทผู้ดำเนินการ');
+  const clear = button('ล้างตัวกรอง');
+  const reviewerLink = button('ดูประวัติของ ' + reviewer.name).first();
+  const pinDetails = button(/^ดูรายละเอียด.*#ABCD1234/);
+  const dialog = page.getByRole('dialog');
+  const defaults = {
+    page_param: 1, actor_role_param: 'ALL', person_param: null, actor_param: null, category_param: 'ALL',
+    date_from_param: null, date_to_param: null, status_param: 'ALL', attention_only_param: false, search_param: '',
+  };
+  const change = async (trigger, expected) => {
+    const [request] = await Promise.all([
+      page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith(rpc)
+        && (!expected.search_param || req.postDataJSON().search_param === expected.search_param)),
+      trigger(),
+    ]);
+    const params = request.postDataJSON();
+    for (const [key, value] of Object.entries(expected)) {
+      if (params[key] !== value) throw new Error(`Audit ${key} expected ${value}, got ${params[key]}`);
+    }
+    await (await request.response()).finished();
+    return params;
+  };
+  const closeDialog = async opener => {
+    if (!await dialog.evaluate(element => element.contains(document.activeElement))) {
+      throw new Error('Audit detail focus was left outside the dialog');
+    }
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    await opener.and(page.locator(':focus')).waitFor();
+  };
+
+  await change(() => button(/Audit Log/i).click(), { ...defaults, page_size_param: 20 });
   await page.getByRole('heading', { name: 'ประวัติระบบ', level: 2 }).waitFor();
-  await pinReference.waitFor();
+  await range(1, 20, 21);
+  await pinDetails.waitFor();
   await page.getByText('อนุมัติคำขอรีเซต PIN', { exact: true }).waitFor();
-  await page.getByText(reviewer.name, { exact: true }).filter({ visible: true }).waitFor();
-  const flagged = auditRequest(params => params.attention_only_param === true);
-  const reviewFilter = page.getByRole('button', { name: /รายการที่ควรตรวจสอบ.*1/ });
-  await reviewFilter.click();
-  await flagged;
-  await page.getByText('พบ 1 รายการ', { exact: true }).waitFor();
-  await page.getByRole('button', { name: /ดูรายละเอียด.*LINE.*#B100ABCD/ }).click();
-  await page.getByText('คำขอรีเซต PIN ใหม่ · ผู้รับ กลุ่ม LINE').first().waitFor();
-  await page.getByText('ผู้รับอาจได้รับข้อความแล้ว ควรตรวจสอบก่อนส่งซ้ำ').waitFor();
-  await assertA11y(page, 'audit notification review');
-  await reviewFilter.click();
-  await pinReference.waitFor();
-  await page.getByRole('button', { name: 'หน้าถัดไป' }).click();
-  await page.getByText('พนักงานคนที่ 20', { exact: true }).waitFor();
+  await reviewerLink.waitFor();
+  if (await clear.isVisible()) throw new Error('Unfiltered history has a clear-filter action');
+  await change(() => button('เฉพาะแอดมิน').click(), { ...defaults, actor_role_param: 'ADMIN' });
+  await range(1, 20, 20);
+  await change(() => button('เฉพาะแอดมิน').click(), defaults);
+  await range(1, 20, 21);
+  const header = page.getByText('วันที่และเวลา', { exact: true });
+  await header.evaluate(element => window.scrollBy({ top: element.getBoundingClientRect().top + 120, behavior: 'instant' }));
+  const headerBox = await header.boundingBox();
+  if (!headerBox || headerBox.y < 0 || headerBox.y > 45) throw new Error('Audit column headings must stay visible while scrolling');
+  await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+
+  await button('แบบกระชับ').click();
+  if (await button('แบบกระชับ').getAttribute('aria-pressed') !== 'true') throw new Error('Compact mode not selected');
+  const autoRefresh = page.getByRole('checkbox', { name: 'รีเฟรชอัตโนมัติทุก 30 วินาที' });
+  await autoRefresh.check();
+  await autoRefresh.uncheck();
+  await change(() => button('หน้าถัดไป').click(), { page_param: 2 });
+  await range(21, 21, 21);
+  await page.getByText('พนักงานคนที่ 18', { exact: true }).waitFor();
   await page.getByText('แก้ไขข้อมูลผู้ใช้งาน', { exact: true }).waitFor();
+  for (const size of [50, 100, 20]) {
+    await change(() => pageSize.selectOption(String(size)), { page_param: 1, page_size_param: size });
+    await range(1, Math.min(21, size), 21);
+  }
+
+  for (const [label, category, total, attention = false] of [
+    ['กิจกรรมวันนี้', 'ALL', 3],
+    ['คำขอรีเซต PIN วันนี้', 'PIN_REQUESTS', 1],
+    ['การแจ้งเตือนวันนี้', 'NOTIFICATIONS', 2],
+    ['รายการที่ควรตรวจสอบวันนี้', 'ALL', 1, true],
+  ]) {
+    await button(label).getByText(String(total), { exact: true }).waitFor();
+    await change(() => button(label).click(), {
+      ...defaults, date_from_param: today, date_to_param: today,
+      category_param: category, attention_only_param: attention,
+    });
+    await range(1, total, total);
+    if (await button(label).getAttribute('aria-pressed') !== 'true') throw new Error('Inactive audit card: ' + label);
+  }
+  await change(() => clear.click(), defaults);
+  await range(1, 20, 21);
+  for (const [label, start, end, total] of [
+    ['เมื่อวาน', day(-1), day(-1), 18],
+    ['วันนี้', today, today, 3],
+    ['7 วันที่ผ่านมา', day(-6), today, 21],
+    ['30 วันที่ผ่านมา', day(-29), today, 21],
+    ['ทั้งหมด', null, null, 21],
+  ]) {
+    await change(() => button(label).click(), { ...defaults, date_from_param: start, date_to_param: end });
+    await range(1, Math.min(20, total), total);
+  }
+  await change(() => role.selectOption('SYSTEM'), { actor_role_param: 'SYSTEM' });
+  await range(1, 1, 1);
+  await change(() => button('ลบตัวกรอง ระบบอัตโนมัติ').click(), defaults);
+  await range(1, 20, 21);
+  const reviewOnly = button('เฉพาะรายการที่ควรตรวจสอบ');
+  await change(() => reviewOnly.click(), { attention_only_param: true });
+  await range(1, 1, 1);
+  const lineDetails = button(/^ดูรายละเอียด.*LINE.*#B100ABCD/);
+  await lineDetails.click();
+  await dialog.getByText('คำขอรีเซต PIN ใหม่ · ผู้รับ กลุ่ม LINE').first().waitFor();
+  await dialog.getByText('ผู้รับอาจได้รับข้อความแล้ว ควรตรวจสอบก่อนส่งซ้ำ').first().waitFor();
+  await assertA11y(page, 'audit notification review');
+  await closeDialog(lineDetails);
+  await change(() => reviewOnly.click(), defaults);
+  await range(1, 20, 21);
 
   await category.selectOption('PIN');
-  await pinReference.waitFor();
-  await page.getByRole('combobox', { name: 'ผู้ดำเนินการ' }).selectOption(reviewer.id);
-  await page.getByRole('combobox', { name: 'ผลการดำเนินการ' }).selectOption('APPROVED');
-  await page.getByLabel('ตั้งแต่วันที่').fill('2026-12-15');
-  await page.getByLabel('ถึงวันที่').fill('2026-12-15');
-  const lookup = auditRequest(params => params.search_param === 'อนุมัติ');
-  await search.fill('อนุมัติ');
-  const request = await lookup;
-  const query = request.postDataJSON();
-  if (query.category_param !== 'PIN' || query.actor_param !== reviewer.id || query.status_param !== 'APPROVED'
-    || query.date_from_param !== '2026-12-15' || query.date_to_param !== '2026-12-15'
-    || query.page_param !== 1 || !query.actions_param?.includes(approval.action)) {
-    throw new Error('Audit request lost filters, page reset or Thai action matching');
-  }
-  await (await request.response()).finished();
-  await page.getByRole('button', { name: /^ดูรายละเอียด/ }).click();
-  await page.getByText('ลำดับเหตุการณ์', { exact: true }).waitFor();
-  await page.getByText('รับคำขอรีเซต PIN').waitFor();
-  await page.getByText('ส่งอีเมลแจ้งแอดมินแล้ว 2 ราย').waitFor();
-  await page.getByText(`อนุมัติโดย ${reviewer.name}`).waitFor();
-  await page.getByText('ส่งอีเมลแจ้งผลแล้ว').waitFor();
-  await page.getByText('ตั้ง PIN ใหม่แล้ว').waitFor();
+  await range(1, 1, 1);
+  await role.selectOption('ADMIN');
+  await select('ผู้ดำเนินการ').selectOption(reviewer.id);
+  await select('ผลการดำเนินการ').selectOption('APPROVED');
+  await button('กำหนดเอง').click();
+  await page.getByLabel('ตั้งแต่วันที่').fill(day(-1));
+  await page.getByLabel('ถึงวันที่').fill(today);
+  const query = await change(() => page.getByLabel('ค้นหาประวัติ').fill('อนุมัติ'), {
+    category_param: 'PIN', actor_param: reviewer.id, actor_role_param: 'ADMIN', status_param: 'APPROVED',
+    date_from_param: day(-1), date_to_param: today, page_param: 1, search_param: 'อนุมัติ',
+  });
+  if (!query.actions_param?.includes(approval.action)) throw new Error('Audit search missed Thai action matching');
+  await pinDetails.click();
+  for (const text of [
+    'ลำดับเหตุการณ์', 'รับคำขอรีเซต PIN', 'ส่งอีเมลแจ้งแอดมินแล้ว 2 ราย',
+    `อนุมัติโดย ${reviewer.name}`, 'ส่งอีเมลแจ้งผลแล้ว', 'ตั้ง PIN ใหม่แล้ว',
+  ]) await dialog.getByText(text).first().waitFor();
   await assertA11y(page, 'desktop audit history with PIN details');
-  await page.getByLabel('ตั้งแต่วันที่').fill('2026-12-16');
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true, value: { writeText: async text => { window.copiedReference = text; } },
+    });
+  });
+  await dialog.getByRole('button', { name: 'คัดลอกเลขอ้างอิง' }).click();
+  const copied = await page.evaluate(() => {
+    const value = window.copiedReference;
+    delete navigator.clipboard;
+    delete window.copiedReference;
+    return value;
+  });
+  if (copied !== '#' + approval.reference) throw new Error('Audit copied an unexpected reference');
+  await change(() => dialog.getByRole('button', { name: 'ดูประวัติทั้งหมดของผู้ใช้นี้' }).click(),
+    { ...defaults, person_param: userId });
+  await dialog.waitFor({ state: 'hidden' });
+  await range(1, 3, 3);
+  await page.getByRole('heading', { name: 'ประวัติของ ' + approval.target_name, exact: true }).waitFor();
+  await change(() => clear.click(), defaults);
+  await range(1, 20, 21);
+  await change(() => reviewerLink.click(), { ...defaults, person_param: reviewer.id });
+  await range(1, 2, 2);
+
+  await button('กำหนดเอง').click();
+  await page.getByLabel('ถึงวันที่').fill(today);
+  await page.getByLabel('ตั้งแต่วันที่').fill(day(1));
   await page.getByText('วันที่เริ่มต้นต้องไม่อยู่หลังวันที่สิ้นสุด').waitFor();
-  if (await pinReference.count()) throw new Error('Invalid filter showed stale audit results');
-  const cleared = auditRequest(params => params.category_param === 'ALL' && !params.search_param
-    && !params.actor_param && !params.date_from_param && !params.date_to_param && params.status_param === 'ALL');
-  await page.getByRole('button', { name: 'ล้างตัวกรอง' }).click();
-  await cleared;
+  if (await pinDetails.count()) throw new Error('Invalid filter showed stale audit results');
+  await change(() => clear.click(), defaults);
+  await range(1, 20, 21);
   await page.getByText('พนักงานคนที่ 1', { exact: true }).waitFor();
 
-  await page.getByRole('button', { name: /Vendors & Users/i }).click();
-  const directory = auditRequest(params => params.category_param === 'DIRECTORY');
-  await page.getByRole('button', { name: 'ประวัติ', exact: true }).click();
-  await directory;
-  await pinReference.waitFor();
+  await button(/Vendors & Users/i).click();
+  await change(() => button('ประวัติ').click(), { category_param: 'DIRECTORY' });
+  await pinDetails.waitFor();
   if (await category.inputValue() !== 'DIRECTORY') throw new Error('Directory audit shortcut lost its default filter');
 
   await page.setViewportSize({ width: 320, height: 800 });
-  const allEvents = auditRequest(params => params.category_param === 'ALL');
-  await page.getByRole('button', { name: 'ประวัติระบบ', exact: true }).click();
-  await allEvents;
-  await pinReference.waitFor();
-  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-  if (overflow > 2) throw new Error(`Mobile audit history has ${overflow}px horizontal overflow`);
+  await change(() => button('ประวัติระบบ').click(), defaults);
+  await pinDetails.waitFor();
+  const checkWidth = async () => {
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    if (overflow > 2) throw new Error(`Mobile audit history has ${overflow}px horizontal overflow`);
+  };
+  await checkWidth();
   await assertA11y(page, 'mobile audit history');
-  const pinRequests = auditRequest(params => params.category_param === 'PIN_REQUESTS');
-  await page.getByRole('button', { name: 'เฉพาะคำขอรีเซต PIN' }).click();
-  await pinRequests;
-  await page.getByText('พบ 1 รายการ', { exact: true }).waitFor();
-  await page.getByRole('button', { name: /^ตัวกรอง/ }).click();
-  await page.getByRole('combobox', { name: 'ผลการดำเนินการ' }).selectOption('REJECTED');
+  await change(() => button('เฉพาะคำขอรีเซต PIN').click(), { category_param: 'PIN_REQUESTS' });
+  await range(1, 1, 1);
+  await pinDetails.click();
+  await dialog.getByText('ตั้ง PIN ใหม่แล้ว').waitFor();
+  await checkWidth();
+  await assertA11y(page, 'mobile PIN timeline');
+  await closeDialog(pinDetails);
+  await button(/^ตัวกรอง/).click();
+  await checkWidth();
+  await select('ผลการดำเนินการ').selectOption('REJECTED');
   await page.getByText('ไม่พบรายการ', { exact: true }).waitFor();
   failNextHistory = true;
-  await page.getByRole('button', { name: 'ล้างตัวกรอง' }).click();
+  await clear.click();
   await page.getByText('โหลดประวัติไม่สำเร็จ').waitFor();
-  await page.getByRole('button', { name: /ลองอีกครั้ง/ }).click();
-  await pinReference.waitFor();
-  await page.getByRole('button', { name: /^ตัวกรอง/ }).click();
+  await button(/ลองอีกครั้ง/).click();
+  await pinDetails.waitFor();
+  if (await button(/^ตัวกรอง/).getAttribute('aria-expanded') === 'true') await button(/^ตัวกรอง/).click();
 }
 
 const server = await preview({ preview: { host: '127.0.0.1', port, strictPort: true }, logLevel: 'error' });

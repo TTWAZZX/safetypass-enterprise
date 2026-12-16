@@ -7,6 +7,7 @@ export const categories = {
   PIN_REQUESTS: 'คำขอรีเซต PIN',
   PIN: 'กิจกรรม PIN ทั้งหมด',
   AUTH: 'การเข้าสู่ระบบ',
+  NOTIFICATIONS: 'อีเมลและ LINE',
   EMAIL: 'การส่งอีเมล',
   LINE: 'การส่ง LINE',
   EXAMS: 'การสอบ',
@@ -36,10 +37,27 @@ export const statuses = {
   UNKNOWN: 'ไม่ระบุผล',
 } as const;
 
+export const actorRoles = {
+  ALL: 'ทุกประเภท',
+  ADMIN: 'แอดมิน',
+  USER: 'ผู้ใช้ทั่วไป',
+  SYSTEM: 'ระบบอัตโนมัติ',
+  APPLICANT: 'ผู้ยื่นคำขอ',
+  UNKNOWN: 'ไม่ทราบผู้ดำเนินการ',
+} as const;
+
+export const dateRanges = {
+  ALL: 'ทั้งหมด', TODAY: 'วันนี้', YESTERDAY: 'เมื่อวาน',
+  WEEK: '7 วันที่ผ่านมา', MONTH: '30 วันที่ผ่านมา', CUSTOM: 'กำหนดเอง',
+} as const;
+
 export type AuditFilters = {
   search: string;
   category: keyof typeof categories;
   actor: string;
+  actorRole: keyof typeof actorRoles;
+  person: { id: string; name: string } | null;
+  range: keyof typeof dateRanges;
   status: keyof typeof statuses;
   attentionOnly: boolean;
   from: string;
@@ -67,10 +85,12 @@ export type AuditEvent = {
   id: string;
   action: string;
   created_at: string;
-  category: Exclude<AuditFilters['category'], 'ALL' | 'DIRECTORY' | 'PIN_REQUESTS'>;
+  category: Exclude<AuditFilters['category'], 'ALL' | 'DIRECTORY' | 'PIN_REQUESTS' | 'NOTIFICATIONS'>;
   status: Exclude<AuditFilters['status'], 'ALL'>;
   actor_id: string | null;
   actor_name: string | null;
+  actor_role: Exclude<AuditFilters['actorRole'], 'ALL'>;
+  target_id: string | null;
   target_name: string | null;
   vendor_name: string | null;
   reference: string | null;
@@ -99,6 +119,7 @@ export type AuditEvent = {
 };
 
 export type AuditPage = {
+  today: { date: string; total: number; pin_requests: number; notifications: number; attention: number; critical?: number };
   actors: { id: string; name: string }[];
   rows: AuditEvent[];
   total: number;
@@ -109,27 +130,54 @@ export type AuditPage = {
 
 export const defaultFilters: AuditFilters = {
   search: '', category: 'ALL', actor: '', status: 'ALL', from: '', to: '', attentionOnly: false,
+  actorRole: 'ALL', person: null, range: 'ALL',
 };
 
-export async function getAuditHistory(filters: AuditFilters, page: number, signal: AbortSignal): Promise<AuditPage> {
+export type DailyMetric = 'total' | 'pin_requests' | 'notifications' | 'attention';
+export const dailyFilters = (metric: DailyMetric): AuditFilters => ({
+  ...defaultFilters, range: 'TODAY',
+  category: metric === 'pin_requests' ? 'PIN_REQUESTS' : metric === 'notifications' ? 'NOTIFICATIONS' : 'ALL',
+  attentionOnly: metric === 'attention',
+});
+
+// Resolve relative dates at request time so automatic refresh can cross Bangkok midnight.
+const bangkokCalendar = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Bangkok', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+export function auditDates(filters: AuditFilters, now = new Date()) {
+  if (filters.range === 'CUSTOM') return { from: filters.from, to: filters.to };
+  if (filters.range === 'ALL') return { from: '', to: '' };
+  const today = bangkokCalendar.format(now);
+  const offset = { TODAY: 0, YESTERDAY: 1, WEEK: 6, MONTH: 29 }[filters.range];
+  const from = new Date(Date.parse(today + 'T00:00:00Z') - offset * 86400000).toISOString().slice(0, 10);
+  return { from, to: filters.range === 'YESTERDAY' ? from : today };
+}
+
+export type AuditPageSize = 20 | 50 | 100;
+export async function getAuditHistory(filters: AuditFilters, page: number, signal: AbortSignal, pageSize: AuditPageSize = 20): Promise<AuditPage> {
   const search = filters.search.trim();
   const actions = matchingAuditActions(search);
-  const { data, error } = await supabase.rpc('admin_get_audit_history', {
+  const { from, to } = auditDates(filters);
+  const { data, error } = await supabase.rpc('admin_get_audit_history_v2', {
     search_param: search,
     category_param: filters.category,
     actor_param: filters.actor || null,
-    date_from_param: filters.from || null,
-    date_to_param: filters.to || null,
+    actor_role_param: filters.actorRole,
+    person_param: filters.person?.id || null,
+    date_from_param: from || null,
+    date_to_param: to || null,
     status_param: filters.status,
     attention_only_param: filters.attentionOnly,
     actions_param: actions.length ? actions : null,
     page_param: page,
-    page_size_param: 20,
+    page_size_param: pageSize,
   }).abortSignal(signal);
   if (error) throw error;
   if (!Array.isArray(data?.rows) || !Array.isArray(data?.actors) || !Number.isInteger(data.total)
     || !Number.isInteger(data.attention_count) || data.attention_count < 0 || data.attention_count > data.total
-    || !Number.isInteger(data.page_size) || data.page_size < 1 || data.page !== page) {
+    || !/^\d{4}-\d{2}-\d{2}$/.test(data.today?.date)
+    || !['total', 'pin_requests', 'notifications', 'attention'].every(key => Number.isInteger(data.today[key]) && data.today[key] >= 0)
+    || data.page_size !== pageSize || data.page !== page) {
     throw new Error('Invalid audit response');
   }
   return data as AuditPage;

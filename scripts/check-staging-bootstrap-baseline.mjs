@@ -54,6 +54,7 @@ const expectedForward = [
   '20261216122000_activity_audit_writers.sql',
   '20261216123000_audit_auth_events.sql',
   '20261216124000_audit_business_events.sql',
+  '20261216140000_admin_audit_history_v2.sql',
 ];
 assert(JSON.stringify(forward) === JSON.stringify(expectedForward), `Unexpected migrations after baseline boundary: ${forward.join(', ')}`);
 
@@ -110,6 +111,7 @@ const tests = [
   'supabase/tests/device_pin_recovery_test.sql',
   'supabase/tests/admin_pin_requests_test.sql',
   'supabase/tests/admin_audit_history_test.sql',
+  'supabase/tests/admin_audit_history_v2_test.sql',
   'supabase/tests/activity_audit_writers_test.sql',
   'supabase/tests/audit_auth_events_test.sql',
   'supabase/tests/audit_business_events_test.sql',

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { supabase } from '../services/supabaseClient';
 import {
-  defaultFilters, getAuditHistory, pinTimeline, type AuditEvent, type PinHistory,
+  auditDates, dailyFilters, defaultFilters, getAuditHistory, pinTimeline, type AuditEvent, type PinHistory,
 } from '../services/adminAuditHistory';
 import { matchingAuditActions, presentAuditLog } from '../services/auditPresentation';
 
@@ -13,6 +13,7 @@ const pin: PinHistory = {
   mail_attempt_at: '2026-12-15T03:13:01Z', mailed_at: '2026-12-15T03:13:02Z',
 };
 const event: AuditEvent = {
+  actor_role: 'ADMIN', target_id: 'user',
   id: 'event', action: 'PIN_REQUEST_ACCEPTED', created_at: pin.reviewed_at!, status: 'APPROVED',
   actor_id: 'actor', actor_name: pin.reviewer_name, category: 'PIN', target_name: 'ผู้ขอ',
   vendor_name: 'บริษัททดสอบ', reference: 'DEADBEEF', details: {}, pin,
@@ -100,20 +101,43 @@ describe('admin audit history', () => {
     expect(rejected[1].label).toBe('ปฏิเสธโดย กิตติ');
   });
 
-  it('requests one server page with a single combination of filters and passes cancellation through', async () => {
-    const data = { rows: [event], total: 21, page_size: 20, page: 2, actors: [], attention_count: 21 };
+  it('uses Bangkok midnight and counts the current date in all preset ranges', () => {
+    const before = new Date('2026-12-31T16:59:59Z');
+    const after = new Date('2026-12-31T17:00:00Z');
+    const day = dailyFilters('total');
+    expect(auditDates(day, before)).toEqual({ from: '2026-12-31', to: '2026-12-31' });
+    expect(auditDates(day, after)).toEqual({ from: '2027-01-01', to: '2027-01-01' });
+    expect(auditDates({ ...day, range: 'YESTERDAY' }, after)).toEqual(auditDates(day, before));
+    expect(auditDates({ ...day, range: 'WEEK' }, after)).toEqual({ from: '2026-12-26', to: '2027-01-01' });
+    expect(auditDates({ ...day, range: 'MONTH' }, after)).toEqual({ from: '2026-12-03', to: '2027-01-01' });
+    expect(auditDates(defaultFilters)).toEqual({ from: '', to: '' });
+  });
+
+  it('matches all four daily cards to their complete daily queries', () => {
+    const today = { ...defaultFilters, range: 'TODAY' };
+    expect(dailyFilters('total')).toEqual(today);
+    expect(dailyFilters('pin_requests')).toEqual({ ...today, category: 'PIN_REQUESTS' });
+    expect(dailyFilters('notifications')).toEqual({ ...today, category: 'NOTIFICATIONS' });
+    expect(dailyFilters('attention')).toEqual({ ...today, attentionOnly: true });
+  });
+
+  it('requests one server page with combined filters using IDs only and passes cancellation through', async () => {
+    const data = { rows: [event], total: 51, page_size: 50, page: 2, actors: [], attention_count: 51,
+      today: { date: '2026-12-16', total: 3, notifications: 2, pin_requests: 1, attention: 0 } };
     const abortSignal = vi.fn().mockResolvedValue({ data, error: null });
     vi.mocked(supabase.rpc).mockReturnValueOnce({ abortSignal } as unknown as ReturnType<typeof supabase.rpc>);
     const signal = new AbortController().signal;
     await expect(getAuditHistory({
       ...defaultFilters, actor: 'actor', status: 'APPROVED', category: 'PIN_REQUESTS', attentionOnly: true,
-      from: '2026-12-14', to: '2026-12-16', search: '  อนุมัติ ',
-    }, 2, signal)).resolves.toEqual(data);
-    expect(supabase.rpc).toHaveBeenCalledWith('admin_get_audit_history', {
+      person: { id: 'user', name: 'Same Name' }, actorRole: 'ADMIN',
+      range: 'CUSTOM', from: '2026-12-14', to: '2026-12-16', search: '  อนุมัติ ',
+    }, 2, signal, 50)).resolves.toEqual(data);
+    expect(supabase.rpc).toHaveBeenCalledWith('admin_get_audit_history_v2', {
+      person_param: 'user', actor_role_param: 'ADMIN',
       category_param: 'PIN_REQUESTS', actor_param: 'actor', status_param: 'APPROVED', attention_only_param: true,
       date_from_param: '2026-12-14', date_to_param: '2026-12-16',
       search_param: 'อนุมัติ', actions_param: expect.arrayContaining(['PIN_REQUEST_ACCEPTED']),
-      page_param: 2, page_size_param: 20,
+      page_param: 2, page_size_param: 50,
     });
     expect(abortSignal).toHaveBeenCalledWith(signal);
   });

@@ -10,6 +10,9 @@ Apply the following migrations in order before publishing the API and web client
 3. `20261216123000_audit_auth_events.sql` attaches login, lockout and PIN events.
 4. `20261216124000_audit_business_events.sql` attaches registration, profile,
    exam, question, permit, supplier pass and configuration events.
+5. `20261216140000_admin_audit_history_v2.sql` adds the read-only
+   `admin_get_audit_history_v2` RPC. Install it before the updated client.
+   The previous RPC remains available for clients with cached assets.
 
 The read-only `admin_get_audit_history` function checks `is_admin()` and
 returns selected fields only. Keep PINs, national IDs, contact addresses,
@@ -21,6 +24,14 @@ independently. Browser events cannot confirm that a file was saved.
 
 - Open **ประวัติระบบ** for all recorded events or **Vendors & Users → ประวัติ**
   for the directory filter. The date range includes both dates in Bangkok.
+- The four cards show totals for the whole system today in Bangkok. Selecting
+  a card replaces the current filters. Selecting a name opens all recorded
+  activity tied to that account ID as actor or subject. The role badge and
+  role filter reflect the current profile. Historical events without a
+  reliable account ID cannot be linked by name.
+- Automatic refresh starts disabled. Enabling it refreshes the selected page
+  every 30 seconds while the tab is visible and the detail panel is closed.
+  Neither viewing nor filtering audit history changes the event records.
 - Select **เฉพาะคำขอรีเซต PIN** and search by the short request reference.
   A reviewed request is listed at review time. Earlier attempts remain
   separate events. Activation also has a separate entry in the full history.

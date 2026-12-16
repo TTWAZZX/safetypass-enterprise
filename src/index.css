@@ -2,6 +2,11 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Clip horizontal overflow without taking sticky audit headers out of the page scroll. */
+.admin-shell > main:has([data-audit-history]) {
+  overflow-x: clip;
+}
+
 /* ========================================= */
 /* 🔥 SAFETYPASS ULTIMATE GLOBAL ANIMATIONS  */
 /* ========================================= */
